@@ -1,11 +1,10 @@
 use tokio::sync::mpsc::Sender;
 use vnc::{ClientMouseEvent, X11Event};
 
-use crate::egui::{self, Rect, Response, Ui, Widget};
+use egui::{Rect, Response, Ui, Widget};
 
 pub(crate) struct VncViewer<'a> {
     pub(crate) texture: &'a egui::TextureHandle,
-    pub(crate) remote_size: egui::Vec2,
     pub(crate) latest_mouse_event: &'a mut ClientMouseEvent,
     pub(crate) input_tx: &'a Sender<X11Event>,
 }
@@ -54,9 +53,10 @@ impl<'a> VncViewer<'a> {
             (mouse_pos.y - image_rect.min.y) / image_rect.height(),
         );
 
+        let remote_size = self.texture.size_vec2();
         let remote_pos = (
-            (relative_pos.0 * self.remote_size.x) as u16,
-            (relative_pos.1 * self.remote_size.y) as u16,
+            (relative_pos.0 * remote_size.x) as u16,
+            (relative_pos.1 * remote_size.y) as u16,
         );
 
         let send_pointer_event = |buttons| {

@@ -1,4 +1,5 @@
 mod connect;
+mod connection;
 mod session;
 mod stage;
 mod viewer;

@@ -16,7 +16,9 @@ impl Painter {
                 vertex: shader::VERTEX,
                 fragment: shader::FRAGMENT,
             },
-            Backend::Metal => unimplemented!("egui painter currently supports OpenGL only"),
+            Backend::Metal => {
+                unimplemented!("egui painter currently supports OpenGL only")
+            }
         };
         let shader_meta = ShaderMeta {
             images: vec!["u_sampler".to_owned()],
@@ -124,15 +126,16 @@ impl Painter {
         &mut self,
         ctx: &mut dyn RenderingBackend,
         primitives: Vec<egui::ClippedPrimitive>,
-        textures_delta: &egui::TexturesDelta,
-        egui_ctx: &egui::Context,
+        mut textures_delta: egui::TexturesDelta,
+        pixels_per_point: f32,
     ) {
-        for (id, delta) in &textures_delta.set {
-            self.set_texture(ctx, *id, delta);
+        for (id, deltas) in textures_delta.set.drain() {
+            for delta in deltas {
+                self.set_texture(ctx, id, &delta);
+            }
         }
 
         let screen_size = miniquad::window::screen_size();
-        let pixels_per_point = egui_ctx.pixels_per_point();
         ctx.begin_default_pass(miniquad::PassAction::Nothing);
         ctx.apply_pipeline(&self.pipeline);
 
@@ -153,11 +156,12 @@ impl Painter {
 
         ctx.end_render_pass();
 
-        for &id in &textures_delta.free {
+        for id in textures_delta.free.drain() {
             if let Some(texture) = self.textures.remove(&id) {
                 ctx.delete_texture(texture);
             }
         }
+        ctx.commit_frame();
     }
 
     fn paint_mesh(
@@ -200,8 +204,7 @@ impl Painter {
         }
 
         let is_downscaled = scale.x < 1.0 || scale.y < 1.0;
-        let is_integer_scale =
-            scale.x >= 1.0 && scale.y >= 1.0 && (scale - scale.round()).abs().max_elem() <= 0.001;
+        let is_integer_scale = (scale - scale.round()).abs().max_elem() <= 0.001;
         let sample_mode = if mesh.texture_id == egui::TextureId::default() {
             1.0
         } else if is_downscaled {
@@ -217,14 +220,15 @@ impl Painter {
                 FilterMode::Linear => 2.0,
             }
         };
-        ctx.apply_uniforms(UniformsSource::table(&shader::Uniforms {
+        let uniforms = shader::Uniforms {
             u_screen_size: (
                 screen_size.0 / pixels_per_point,
                 screen_size.1 / pixels_per_point,
             ),
             u_texture: (texture_size.x, texture_size.y, scale.x, scale.y),
             u_sample_mode: sample_mode,
-        }));
+        };
+        ctx.apply_uniforms(UniformsSource::table(&uniforms));
 
         let min_x = (pixels_per_point * clip_rect.min.x).clamp(0.0, screen_size.0);
         let min_y = (pixels_per_point * clip_rect.min.y).clamp(0.0, screen_size.1);

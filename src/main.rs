@@ -7,7 +7,7 @@ mod platform;
 
 use crate::egui::EguiMq;
 use client::Stage;
-use miniquad::conf::Conf;
+use miniquad::conf::{Conf, LinuxBackend, Platform};
 use miniquad::window;
 use tracing::Level;
 
@@ -45,11 +45,16 @@ fn main() {
 
     let rt_handle = rt.handle().clone();
 
+    let platform = Platform {
+        linux_backend: LinuxBackend::WaylandWithX11Fallback,
+        ..Default::default()
+    };
     let conf = Conf {
         window_title: "VNC Viewer".into(),
         high_dpi: true,
         sample_count: 0,
         window_resizable: false,
+        platform,
         ..Default::default()
     };
 

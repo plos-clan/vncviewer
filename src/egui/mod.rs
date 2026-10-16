@@ -1,12 +1,12 @@
 mod painter;
 
 use egui::epaint::text::{FontInsert, FontPriority, InsertFontFamily};
-pub(crate) use egui::*;
 use system_fonts::{FontStyle, FoundFontSource, find_for_system_locale};
 
 pub(crate) struct EguiMq {
     pub(crate) ctx: egui::Context,
     input: egui::RawInput,
+    modifiers: egui::Modifiers,
     mq_ctx: Box<dyn miniquad::RenderingBackend>,
     painter: painter::Painter,
 }
@@ -39,6 +39,7 @@ impl EguiMq {
         Self {
             ctx,
             input: egui::RawInput::default(),
+            modifiers: egui::Modifiers::default(),
             mq_ctx,
             painter,
         }
@@ -58,8 +59,8 @@ impl EguiMq {
         self.painter.paint(
             &mut *self.mq_ctx,
             primitives,
-            &output.textures_delta,
-            &self.ctx,
+            output.textures_delta,
+            output.pixels_per_point,
         );
     }
 
@@ -72,8 +73,9 @@ impl EguiMq {
 
     pub(crate) fn mouse_wheel_event(&mut self, dx: f32, dy: f32) {
         self.input.events.push(egui::Event::MouseWheel {
-            modifiers: self.input.modifiers,
+            modifiers: self.modifiers,
             unit: egui::MouseWheelUnit::Line,
+            source: egui::MouseWheelSource::Unknown,
             delta: egui::vec2(dx, dy),
             phase: egui::TouchPhase::Move,
         });
@@ -85,8 +87,8 @@ impl EguiMq {
             || ('\u{100000}'..='\u{10fffd}').contains(&chr);
         if !private_use
             && !chr.is_ascii_control()
-            && !self.input.modifiers.ctrl
-            && !self.input.modifiers.mac_cmd
+            && !self.modifiers.ctrl
+            && !self.modifiers.mac_cmd
         {
             self.input.events.push(egui::Event::Text(chr.to_string()));
         }
@@ -109,7 +111,12 @@ impl EguiMq {
                 keymods.ctrl
             },
         };
-        self.input.modifiers = modifiers;
+        if self.modifiers != modifiers {
+            self.modifiers = modifiers;
+            self.input
+                .events
+                .push(egui::Event::ModifiersChanged(modifiers));
+        }
 
         if pressed && modifiers.command {
             match keycode {
@@ -117,7 +124,7 @@ impl EguiMq {
                 miniquad::KeyCode::C => self.input.events.push(egui::Event::Copy),
                 miniquad::KeyCode::V => {
                     if let Some(text) = miniquad::window::clipboard_get() {
-                        self.input.events.push(egui::Event::Text(text));
+                        self.input.events.push(egui::Event::Paste(text));
                     }
                 }
                 _ => {}
@@ -140,7 +147,9 @@ impl EguiMq {
         for command in output.commands {
             match command {
                 egui::OutputCommand::CopyText(text) => miniquad::window::clipboard_set(&text),
-                egui::OutputCommand::OpenUrl(_) | egui::OutputCommand::CopyImage(_) => {}
+                egui::OutputCommand::OpenUrl(_)
+                | egui::OutputCommand::CopyImage(_)
+                | egui::OutputCommand::TextSelectionSettled(_) => {}
             }
         }
 
@@ -186,7 +195,7 @@ impl EguiMq {
                 miniquad::MouseButton::Unknown => egui::PointerButton::Primary,
             },
             pressed,
-            modifiers: self.input.modifiers,
+            modifiers: self.modifiers,
         });
     }
 

@@ -1,18 +1,14 @@
-use std::time::Duration;
-
-use anyhow::Result;
 use arboard::Clipboard;
 use miniquad::{EventHandler, KeyCode, KeyMods, MouseButton, window};
-use tokio::sync::mpsc::{Receiver, Sender, channel};
-use tokio::time::{MissedTickBehavior, interval};
-use tokio::{net::TcpStream, runtime::Handle};
-use vnc::{ClientKeyEvent, Credentials, PixelFormat, VncConnector, VncEvent, X11Event};
+use tokio::runtime::Handle;
+use vnc::{ClientKeyEvent, X11Event};
 
-use crate::egui::{self, EguiMq};
+use crate::egui::EguiMq;
 #[cfg(windows)]
 use crate::platform::windows;
 
 use super::connect::ConnectForm;
+use super::connection::Connection;
 use super::session::VncSession;
 
 pub(crate) struct Stage {
@@ -34,27 +30,6 @@ impl Stage {
         }
     }
 
-    fn start_connection(&mut self, host: String, credentials: Credentials) {
-        let (vnc_event_tx, vnc_event_rx) = channel::<VncEvent>(128);
-        let (input_tx, input_rx) = channel::<X11Event>(128);
-
-        self.rt_handle.spawn(async move {
-            if let Err(e) = vnc_task(host, credentials, input_rx, &vnc_event_tx).await {
-                tracing::error!("VNC connection failed: {}", e);
-                let _ = vnc_event_tx.send(VncEvent::Error(e.to_string())).await;
-            }
-        });
-
-        self.vnc = Some(VncSession::new(input_tx, vnc_event_rx));
-    }
-
-    fn handle_vnc_events(&mut self) {
-        let ctx = self.egui_mq.ctx.clone();
-        if let Some(vnc) = &mut self.vnc {
-            vnc.handle_events(&ctx, &mut self.clipboard);
-        }
-    }
-
     fn send_key(&self, keycode: KeyCode, down: bool) {
         let miniquad_key_to_x11_keysym = |key| {
             let key_val = key as u32;
@@ -68,7 +43,7 @@ impl Stage {
         if let Some(vnc) = &self.vnc {
             let keycode = miniquad_key_to_x11_keysym(keycode);
             let event = ClientKeyEvent { keycode, down };
-            vnc.send_input(X11Event::KeyEvent(event), "key");
+            vnc.send_input(X11Event::KeyEvent(event));
         }
     }
 
@@ -78,69 +53,22 @@ impl Stage {
         };
 
         match self.clipboard.as_mut().map(Clipboard::get_text) {
-            Some(Ok(text)) => vnc.send_input(X11Event::CopyText(text), "clipboard"),
-            Some(Err(e)) => tracing::error!("Failed to read local clipboard: {}", e),
+            Some(Ok(text)) => vnc.send_input(X11Event::CopyText(text)),
+            Some(Err(e)) => {
+                tracing::error!("Failed to read local clipboard: {}", e)
+            }
             None => tracing::error!("Local clipboard is unavailable"),
         }
     }
-}
-
-async fn vnc_task(
-    host: String,
-    credentials: Credentials,
-    mut input_rx: Receiver<X11Event>,
-    vnc_event_tx: &Sender<VncEvent>,
-) -> Result<()> {
-    let tcp = TcpStream::connect(&host).await?;
-
-    let vnc_client = VncConnector::new(tcp)
-        .allow_shared(true)
-        .set_credentials(credentials)
-        .set_pixel_format(PixelFormat::rgba())
-        .build()?
-        .try_start()
-        .await?
-        .finish()?;
-
-    let mut refresh_timer = interval(Duration::from_millis(16));
-    refresh_timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
-
-    loop {
-        tokio::select! {
-            _ = refresh_timer.tick() => {
-                vnc_client.input(X11Event::Refresh).await?;
-            }
-
-            input_event = input_rx.recv() => {
-                let Some(input_event) = input_event else {
-                    break;
-                };
-                vnc_client.input(input_event).await?;
-            }
-
-            result = vnc_client.poll_event() => {
-                match result {
-                    Ok(Some(event)) => {
-                        vnc_event_tx.send(event).await?;
-                    }
-                    Ok(None) => {}
-                    Err(e) => {
-                        tracing::error!("{}", e.to_string());
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    Ok(())
 }
 
 impl EventHandler for Stage {
     fn update(&mut self) {}
 
     fn draw(&mut self) {
-        self.handle_vnc_events();
+        if let Some(vnc) = &mut self.vnc {
+            vnc.handle_events(&self.egui_mq.ctx, &mut self.clipboard);
+        }
         let mut request = None;
         let mut disconnect = false;
 
@@ -172,8 +100,9 @@ impl EventHandler for Stage {
             }
         }
 
-        if let Some((host, credentials)) = request {
-            self.start_connection(host, credentials);
+        if let Some(request) = request {
+            let connection = Connection::spawn(request, &self.rt_handle);
+            self.vnc = Some(VncSession::new(connection));
         }
     }
 
@@ -205,7 +134,7 @@ impl EventHandler for Stage {
         self.egui_mq.key_event(keycode, keymods, true);
         if keycode == KeyCode::F8 {
             let ctx = &self.egui_mq.ctx;
-            let popup_id = egui::Id::new("vnc_f8_menu");
+            let popup_id = egui::Id::unique("vnc_f8_menu");
             let pos = ctx
                 .pointer_latest_pos()
                 .or_else(|| ctx.pointer_hover_pos())
