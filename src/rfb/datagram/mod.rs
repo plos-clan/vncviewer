@@ -29,7 +29,7 @@ pub(super) enum Order {
     Sequential,
     Independent,
     Preview,
-    Replay,
+    Delivered,
 }
 
 pub(super) struct Update {

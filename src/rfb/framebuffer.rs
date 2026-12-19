@@ -121,6 +121,13 @@ impl Storage {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Batch {
+    Direct,
+    Page(Page),
+    Preview,
+}
+
 pub(super) struct Framebuffer {
     pub(super) size: ImageSize,
     storage: Storage,
@@ -128,7 +135,7 @@ pub(super) struct Framebuffer {
     used: usize,
     changes: SmallVec<[Change; 4]>,
     whole: bool,
-    page: Option<Page>,
+    batch: Batch,
 }
 
 impl Framebuffer {
@@ -140,23 +147,25 @@ impl Framebuffer {
             used: 0,
             changes: SmallVec::new(),
             whole: false,
-            page: None,
+            batch: Batch::Direct,
         }
     }
 
-    pub(super) fn begin(&mut self, next: Option<Page>, count: u16) -> Result<(), VncError> {
-        if let Some(page) = next
-            && page.part != 0
-        {
-            let previous = self.page.ok_or(VncError::InvalidImageData)?;
-            let follows = previous.part.checked_add(1) == Some(page.part);
-            if previous.last || previous.generation != page.generation || !follows {
-                return Err(VncError::InvalidImageData);
+    pub(super) fn begin(&mut self, next: Batch, count: u16) -> Result<(), VncError> {
+        match next {
+            Batch::Page(page) if page.part != 0 => {
+                let Batch::Page(previous) = self.batch else {
+                    return Err(VncError::InvalidImageData);
+                };
+                let follows = previous.part.checked_add(1) == Some(page.part);
+                if previous.last || previous.generation != page.generation || !follows {
+                    return Err(VncError::InvalidImageData);
+                }
             }
-        } else if self.page.is_some_and(|page| !page.last) {
-            self.discard();
+            _ if matches!(self.batch, Batch::Page(p) if !p.last) => self.discard(),
+            _ => {}
         }
-        self.page = next;
+        self.batch = next;
         let pending = self.changes.len() + usize::from(count);
         if pending > BUFFER_BYTES / size_of::<Change>() {
             return Err(VncError::ResourceLimit);
@@ -195,7 +204,7 @@ impl Framebuffer {
 
     pub(super) fn raster(&mut self, rect: Rect) -> Result<Raster<'_>, VncError> {
         let size = rect.size;
-        let direct = self.page.is_none();
+        let direct = matches!(self.batch, Batch::Direct);
         if direct && size == self.size {
             self.changes.clear();
             self.used = 0;
@@ -264,14 +273,14 @@ impl Framebuffer {
         self.changes.clear();
         self.used = 0;
         self.whole = false;
-        self.page = None;
+        self.batch = Batch::Direct;
     }
 
     pub(super) fn finish(&mut self, published: &mut Option<Frame>) -> Result<bool, VncError> {
-        if self.page.is_some_and(|page| !page.last) {
+        if matches!(self.batch, Batch::Page(page) if !page.last) {
             return Ok(false);
         }
-        self.page = None;
+        self.batch = Batch::Direct;
         if self.changes.is_empty() && !self.whole {
             return Ok(false);
         }

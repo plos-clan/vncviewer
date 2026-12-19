@@ -14,6 +14,8 @@ use super::protocol::{PacketSink, UpdateCommand};
 use xkeysym::Keysym;
 
 const INPUT_BYTES: usize = TEXT_BYTES * 2;
+const GRACE: Duration = Duration::from_millis(120);
+const EDGE_LIMIT: usize = (super::datagram::INPUT_BYTES - HISTORY_HEADER) / 8;
 pub(super) const HISTORY_HEADER: usize = 8 + 8 + 2 + 2;
 
 pub(super) trait UpdateSource {
@@ -30,7 +32,12 @@ pub(crate) struct Input {
 #[derive(Default)]
 struct Samples {
     motion: Option<Pointer>,
-    repeat: Option<Keysym>,
+    repeat: Option<Repeat>,
+}
+
+struct Repeat {
+    key: Keysym,
+    expires: Instant,
 }
 
 pub(super) struct InputReceiver {
@@ -51,6 +58,7 @@ struct Backlog {
     history: History,
     events: Vec<InputEvent>,
     used: usize,
+    pending: Option<Repeat>,
 }
 
 #[derive(Default)]
@@ -60,12 +68,12 @@ struct History {
     motion: u64,
     position: Option<Pointer>,
     confirmed_at: Option<Instant>,
+    acknowledged: u64,
 }
 
 impl History {
     fn append(&mut self, packet: [u8; 8]) {
-        const LIMIT: usize = (super::datagram::INPUT_BYTES - HISTORY_HEADER) / 8;
-        if self.edges.len() == LIMIT {
+        if self.edges.len() == EDGE_LIMIT {
             self.edges.pop_front();
         }
         self.edges.push_back(packet);
@@ -79,6 +87,13 @@ impl History {
         }
     }
 
+    fn can_repeat(&self) -> bool {
+        let pending = self.end - self.acknowledged;
+        let complete = pending == self.edges.len() as u64;
+        let room = self.edges.len() + 2 <= EDGE_LIMIT / 2;
+        complete && room && self.confirmed_at.is_some_and(|at| at.elapsed() < GRACE)
+    }
+
     fn record(&mut self, event: &InputEvent) {
         match event {
             InputEvent::Motion { .. } => {}
@@ -86,7 +101,6 @@ impl History {
                 self.position = None;
                 self.append(point.packet());
             }
-            InputEvent::Key(KeyStroke::Repeat(_)) => {}
             InputEvent::Key(stroke) => self.key(*stroke),
             InputEvent::Clipboard(_) => {
                 self.end += 1;
@@ -127,16 +141,6 @@ impl Backlog {
         }
         self.push(event)
     }
-
-    fn cancel_repeat(&mut self, key: Option<Keysym>) {
-        let Some(InputEvent::Key(KeyStroke::Repeat(keysym))) = self.events.last() else {
-            return;
-        };
-        if key.is_none_or(|key| key == *keysym) {
-            self.events.pop();
-            self.used -= size_of::<InputEvent>();
-        }
-    }
 }
 
 enum Batch {
@@ -149,13 +153,20 @@ impl InputQueue {
     pub fn confirm(&self, edge: u64, motion: u64) {
         let mut backlog = self.backlog.lock().unwrap();
         let history = &mut backlog.history;
-        let keep = history.end.saturating_sub(edge) as usize;
+        if edge > history.end || edge < history.acknowledged || motion > history.motion {
+            return;
+        }
+        let progress = edge > history.acknowledged;
+        history.acknowledged = edge;
+        let keep = (history.end - edge) as usize;
         let count = history.edges.len().saturating_sub(keep);
         history.edges.drain(..count);
         if history.motion > motion {
             return;
         }
-        history.confirmed_at = Some(Instant::now());
+        if progress || history.edges.is_empty() || history.position.is_some() {
+            history.confirmed_at = Some(Instant::now());
+        }
         if history.position.is_none() {
             return;
         }
@@ -188,13 +199,22 @@ impl InputQueue {
     }
 
     fn take(&self, batch: &mut Vec<InputEvent>) -> Batch {
-        const MOTION_GRACE: Duration = Duration::from_millis(120);
         let mut backlog = self.backlog.lock().unwrap();
+        let sample = backlog
+            .pending
+            .take()
+            .filter(|r| Instant::now() < r.expires);
+        if let Some(sample) = sample {
+            let event = InputEvent::Key(KeyStroke::Tap(sample.key));
+            if backlog.push(event).is_ok() {
+                self.datagram.notify_one();
+            }
+        }
         if backlog.events.is_empty() {
             return Batch::Wait;
         }
         let replaceable = matches!(backlog.events.as_slice(), [InputEvent::Motion { .. }]);
-        let deadline = backlog.history.confirmed_at.map(|at| at + MOTION_GRACE);
+        let deadline = backlog.history.confirmed_at.map(|at| at + GRACE);
         if replaceable
             && let Some(due) = deadline
             && due > Instant::now()
@@ -202,34 +222,32 @@ impl InputQueue {
             return Batch::Pending(due);
         }
         mem::swap(batch, &mut backlog.events);
-        if let Some(InputEvent::Key(stroke @ KeyStroke::Repeat(_))) = batch.last() {
-            backlog.history.key(*stroke);
-            self.datagram.notify_one();
-        }
         Batch::Send(backlog.used)
     }
 
     fn publish(&self, samples: Samples, ordered: Option<InputEvent>) -> Result<(), VncError> {
         let mut backlog = self.backlog.lock().unwrap();
         let reliable = ordered.is_some();
-        let wake = backlog.events.is_empty() || reliable;
-        let writable = backlog.used == 0;
-        let immediate = samples.motion.is_some() || reliable;
+        let wake = backlog.events.is_empty() || reliable || samples.repeat.is_some();
+        let mut immediate = samples.motion.is_some() || reliable;
         if immediate {
-            backlog.cancel_repeat(None);
+            backlog.pending = None;
         }
         if let Some(pointer) = samples.motion {
             backlog.motion(pointer)?;
         }
         if let Some(event) = ordered {
             backlog.push(event)?;
-        } else if let Some(keysym) = samples.repeat
-            && writable
-        {
-            let repeat = InputEvent::Key(KeyStroke::Repeat(keysym));
-            backlog.push(repeat)?;
+        } else if let Some(repeat) = samples.repeat.filter(|r| Instant::now() < r.expires) {
+            if backlog.history.can_repeat() {
+                backlog.pending = None;
+                backlog.push(InputEvent::Key(KeyStroke::Tap(repeat.key)))?;
+                immediate = true;
+            } else {
+                backlog.pending = Some(repeat);
+            }
         }
-        let notify = wake && !backlog.events.is_empty();
+        let notify = wake && (!backlog.events.is_empty() || backlog.pending.is_some());
         drop(backlog);
         if immediate {
             self.datagram.notify_one();
@@ -259,18 +277,21 @@ impl Input {
 
     pub(crate) fn key(&mut self, stroke: KeyStroke) {
         match stroke {
-            KeyStroke::Repeat(symbol) => self.samples.repeat = Some(symbol),
+            KeyStroke::Repeat(key) => {
+                self.samples.repeat = Some(Repeat {
+                    key,
+                    expires: Instant::now() + GRACE,
+                });
+            }
             _ => self.publish(Some(InputEvent::Key(stroke))),
         }
     }
 
     pub(crate) fn cancel_repeat(&mut self, symbol: Keysym) {
-        if self.samples.repeat == Some(symbol) {
-            self.samples.repeat = None;
-        }
+        let matches = |r: &mut Repeat| r.key == symbol;
+        self.samples.repeat.take_if(matches);
         if let Some(queue) = self.queue.upgrade() {
-            let mut backlog = queue.backlog.lock().unwrap();
-            backlog.cancel_repeat(Some(symbol));
+            queue.backlog.lock().unwrap().pending.take_if(matches);
         }
     }
 

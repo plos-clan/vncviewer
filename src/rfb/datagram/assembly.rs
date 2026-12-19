@@ -276,7 +276,7 @@ impl Assembly {
     fn extract(&mut self, at: usize) -> Result<Update, reed_solomon_simd::Error> {
         let block = &mut self.blocks[at];
         let layout = block.layout;
-        if layout.order != Order::Replay {
+        if layout.order != Order::Delivered {
             block.repair(&mut self.decoder)?;
         }
         let mut update = Update {
@@ -288,7 +288,7 @@ impl Assembly {
         };
         update.data.truncate(layout.length);
         if block.id != self.delivered + 1 {
-            block.layout.order = Order::Replay;
+            block.layout.order = Order::Delivered;
             return Ok(update);
         }
         if layout.order == Order::Preview {

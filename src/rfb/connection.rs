@@ -3,14 +3,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::auth::Greeting;
-use super::codec::{Desktop, Path};
+use super::codec::{Codecs, Path};
 use super::datagram::{Channel, Order, Receipt, Update};
 use super::display::Updates;
+use super::framebuffer::Framebuffer;
 use super::input::InputReceiver;
 use super::memory::PayloadRead;
 use super::protocol::{PacketSink, PictureMode, ServerMsg};
 use super::{Credentials, Display, Input, VncError};
-use smallvec::SmallVec;
 use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex, oneshot};
@@ -191,7 +191,6 @@ impl ConnectionRequest {
             initialization = ?(requested - authenticated),
             "First framebuffer requested"
         );
-        let desktop = Desktop::new(screen);
         let (reader, writer) = tokio::io::split(stream);
         let writer = Arc::new(Mutex::new(BufWriter::new(writer)));
         let outgoing = input.write_to(writer.clone(), display.clone());
@@ -199,12 +198,12 @@ impl ConnectionRequest {
 
         let mut decoder = Decoder {
             reader: BufReader::new(reader),
-            desktop,
+            codecs: Codecs::default(),
+            frame: Framebuffer::new(screen),
             display,
             channel,
             epoch: 0,
             decoded: 0,
-            previews: SmallVec::new(),
         };
         let receiving = decoder.receive(writer.as_ref());
         tokio::select! {
@@ -224,12 +223,12 @@ impl<W: AsyncWrite + Unpin> PacketSink for Mutex<W> {
 
 struct Decoder<'a, R> {
     reader: R,
-    desktop: Desktop,
+    codecs: Codecs,
+    frame: Framebuffer,
     display: &'a Display,
     channel: Channel,
     epoch: u64,
     decoded: u64,
-    previews: SmallVec<[(u64, Vec<u8>); 2]>,
 }
 
 impl<R: PayloadRead> Decoder<'_, R> {
@@ -247,7 +246,7 @@ impl<R: PayloadRead> Decoder<'_, R> {
         match ServerMsg::read(tag, &mut self.reader).await? {
             FramebufferUpdate(count) => self.frame(count).await?,
             Datagram(offer) => self.channel.open(&offer, writer).await?,
-            EndOfContinuousUpdates => self.display.end_continuous(self.desktop.frame.size),
+            EndOfContinuousUpdates => self.display.end_continuous(self.frame.size),
             ServerCutText(text) => self.display.clipboard(text),
             Fence(fence) => self.respond(fence, writer).await?,
             Bell => {}
@@ -270,66 +269,51 @@ impl<R: PayloadRead> Decoder<'_, R> {
         Ok(())
     }
 
-    async fn apply(&mut self, mut update: Update) -> Result<(), VncError> {
+    async fn apply(&mut self, update: Update) -> Result<(), VncError> {
         if update.epoch != self.epoch {
             return Ok(());
         }
-        if self.stage(&mut update).await.is_err() {
-            self.desktop.frame.discard();
-            self.previews.clear();
+        if self.stage(&update).await.is_err() {
+            self.frame.discard();
             self.channel.receipt(Receipt::Reset).await;
             return Ok(());
         }
-        if update.order == Order::Preview || self.previews.is_empty() {
-            self.display.commit(&mut self.desktop.frame)?;
+        if update.order != Order::Delivered {
+            self.display.commit(&mut self.frame)?;
         }
         self.channel.receipt(Receipt::Frame(update)).await;
         Ok(())
     }
 
-    async fn stage(&mut self, update: &mut Update) -> Result<(), VncError> {
+    async fn stage(&mut self, update: &Update) -> Result<(), VncError> {
         let sequence = update.sequence;
-        match update.order {
-            Order::Preview => {
-                let at = self.previews.partition_point(|(id, _)| *id < sequence);
-                let data = std::mem::take(&mut update.data);
-                self.previews.insert(at, (sequence, data));
-                return self.overlay().await;
-            }
-            Order::Independent => {
-                self.overlay().await?;
-                self.previews.retain(|(id, _)| *id > sequence);
-            }
+        let path = match update.order {
+            Order::Preview => Path::Preview,
+            Order::Independent => Path::Media,
             _ if sequence != self.decoded + 1 => return Err(VncError::InvalidImageData),
-            Order::Replay => {
-                if self.previews.first().is_none_or(|(id, _)| *id != sequence) {
-                    return Err(VncError::InvalidImageData);
-                }
-                update.data = self.previews.remove(0).1;
+            Order::Delivered => {
+                self.decoded = sequence;
+                return Ok(());
             }
-            Order::Sequential => {}
-        }
-        let replay = update.order == Order::Replay;
-        self.desktop.datagram(&update.data, replay).await?;
-        self.decoded = sequence;
-        Ok(())
-    }
-
-    async fn overlay(&mut self) -> Result<(), VncError> {
-        for (_, data) in &self.previews {
-            self.desktop.datagram(data, true).await?;
+            Order::Sequential => Path::Media,
+        };
+        self.codecs
+            .datagram(&mut self.frame, &update.data, path)
+            .await?;
+        if update.order != Order::Preview {
+            self.decoded = sequence;
         }
         Ok(())
     }
 
     async fn frame(&mut self, count: u16) -> Result<(), VncError> {
         self.epoch += 1;
-        self.overlay().await?;
-        self.previews.clear();
         self.channel.receipt(Receipt::Desktop(self.epoch)).await;
         let schedule = |request| self.display.schedule(request);
         let path = Path::Ordered(&schedule);
-        self.desktop.update(&mut self.reader, count, path).await?;
-        self.display.commit(&mut self.desktop.frame)
+        self.codecs
+            .update(&mut self.frame, &mut self.reader, count, path)
+            .await?;
+        self.display.commit(&mut self.frame)
     }
 }

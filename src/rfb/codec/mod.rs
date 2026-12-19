@@ -5,10 +5,9 @@ mod tight;
 mod zrle;
 
 use super::VncError;
-use super::framebuffer::Framebuffer;
+use super::framebuffer::{Batch, Framebuffer};
 use super::memory::{Buffer, PayloadRead};
 use super::protocol::{Compression, FrameRequest, Image, Rectangle};
-use crate::frame::ImageSize;
 use bytes::Buf;
 use tokio::io::AsyncReadExt;
 
@@ -40,18 +39,16 @@ struct Scratch {
     filtered: Buffer,
 }
 
-pub(super) struct Desktop {
-    pub frame: Framebuffer,
+pub(super) struct Codecs {
     video: h264::Video,
     scratch: Scratch,
     streams: [Streams; 2],
     planar: stream::Planar,
 }
 
-impl Desktop {
-    pub(super) fn new(size: ImageSize) -> Self {
+impl Default for Codecs {
+    fn default() -> Self {
         Self {
-            frame: Framebuffer::new(size),
             planar: stream::Planar::default(),
             video: h264::Video::default(),
             scratch: Scratch::default(),
@@ -61,18 +58,23 @@ impl Desktop {
             }),
         }
     }
+}
 
+impl Codecs {
     pub(super) async fn datagram(
         &mut self,
+        frame: &mut Framebuffer,
         mut data: &[u8],
-        preview: bool,
+        path: Path<'_>,
     ) -> Result<(), VncError> {
         if data.len() < 4 || data.get_u16() != 0 {
             return Err(VncError::InvalidImageData);
         }
         let count = data.get_u16();
-        let path = if preview { Path::Preview } else { Path::Media };
-        self.update(&mut data, count, path).await?;
+        if count == 0 {
+            return Err(VncError::InvalidImageData);
+        }
+        self.update(frame, &mut data, count, path).await?;
         if !data.is_empty() {
             return Err(VncError::InvalidImageData);
         }
@@ -81,38 +83,45 @@ impl Desktop {
 
     pub(super) async fn update(
         &mut self,
+        frame: &mut Framebuffer,
         input: &mut impl PayloadRead,
         count: u16,
         path: Path<'_>,
     ) -> Result<(), VncError> {
         let ordered = matches!(path, Path::Ordered(_));
         let preview = matches!(path, Path::Preview);
-        let mut page = None;
-        let mut request = FrameRequest::Incremental(self.frame.size);
+        let mut still = preview;
+        let mut request = FrameRequest::Incremental(frame.size);
         let mut tail = None;
         for index in 0..count {
-            let rect = Rectangle::read(input, self.frame.size).await?;
-            if index == 0 {
-                page = match rect {
-                    Rectangle::Page(p) if !preview && count > 1 => Some(p),
-                    Rectangle::Page(_) => return Err(VncError::InvalidImageData),
-                    _ => None,
-                };
-                self.frame.begin(page, count)?;
-                if page.is_some() {
-                    continue;
+            let rect = Rectangle::read(input, frame.size).await?;
+            if let Rectangle::Page(page) = rect {
+                if index != 0 || preview || count < 2 {
+                    return Err(VncError::InvalidImageData);
                 }
+                frame.begin(Batch::Page(page), count)?;
+                still = true;
+                continue;
             }
-            let still = page.is_some() || preview;
+            if index == 0 {
+                let batch = if preview {
+                    Batch::Preview
+                } else {
+                    Batch::Direct
+                };
+                frame.begin(batch, count)?;
+            }
             let image = match rect {
                 Rectangle::LastRect if ordered && !still => break,
                 Rectangle::Empty if ordered && !still => continue,
                 Rectangle::DesktopSize(size) if ordered && !still => {
-                    request = self.resize(size);
+                    *frame = Framebuffer::new(size);
+                    self.video.reset();
+                    request = FrameRequest::Full(size);
                     continue;
                 }
                 Rectangle::Copy { source, target } if !still => {
-                    self.frame.copy(source, target);
+                    frame.copy(source, target);
                     continue;
                 }
                 Rectangle::Image(image) if path.accepts(&image, still) => image,
@@ -122,29 +131,23 @@ impl Desktop {
                 tail = Some(image);
                 break;
             }
-            self.decode(image, input).await?;
+            self.decode(frame, image, input).await?;
         }
         if let Path::Ordered(schedule) = path {
             schedule(request);
         }
         if let Some(image) = tail {
-            self.decode(image, input).await?;
+            self.decode(frame, image, input).await?;
         }
         Ok(())
     }
 
-    fn resize(&mut self, size: ImageSize) -> FrameRequest {
-        self.frame = Framebuffer::new(size);
-        self.video.reset();
-        FrameRequest::Full(size)
-    }
-
     async fn decode(
         &mut self,
+        frame: &mut Framebuffer,
         image: Image,
         reader: &mut impl PayloadRead,
     ) -> Result<(), VncError> {
-        let frame = &mut self.frame;
         let scratch = &mut self.scratch;
         match image {
             Image::ResetVideo => {
