@@ -1,0 +1,27 @@
+mod damage;
+mod geometry;
+
+use std::sync::Arc;
+
+pub(crate) use damage::{Damage, Region};
+pub(crate) use geometry::{ImageSize, Rect};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
+#[repr(C, align(4))]
+pub(crate) struct Pixel(pub(crate) [u8; 4]);
+
+pub(crate) struct Frame {
+    pub(crate) size: ImageSize,
+    pub(crate) pixels: Arc<Vec<Pixel>>,
+    pub(crate) damage: Damage<Rect>,
+}
+
+impl Frame {
+    pub(crate) fn snapshot(&mut self) -> Self {
+        Self {
+            size: self.size,
+            pixels: self.pixels.clone(),
+            damage: std::mem::take(&mut self.damage),
+        }
+    }
+}

@@ -1,5 +1,6 @@
+mod clipboard;
 mod connect;
-mod connection;
+mod keys;
 mod session;
 mod stage;
 mod viewer;

@@ -2,6 +2,7 @@
 name = "vncviewer"
 version = "0.1.0"
 edition = "2024"
+license = "Apache-2.0"
 
 [profile.release]
 lto = true
@@ -10,42 +11,67 @@ panic = "abort"
 codegen-units = 1
 
 [dependencies]
-arboard = { version = "3.7.0", default-features = false }
-tracing-subscriber = "0.3.23"
-bytemuck = "1.25.2"
-keyring-core = "1.0.1"
-miniquad = "0.4.11"
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
-tracing = { version = "0.1.44", features = ["log"] }
+arboard = { version = "3.7.0", default-features = false, features = ["wayland-data-control"] }
+bytes = "1.12.2"
+bytemuck = { version = "1.25.2", features = ["derive", "extern_crate_alloc"] }
+des = "0.9.0"
+egui = { version = "0.38.1", default-features = false }
+egui-winit = { version = "0.38.1", default-features = false, features = ["clipboard"] }
+flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs", "runtime_detection"] }
+fast_image_resize = { version = "6.2.0", features = ["only_u8x4"] }
+keyring-core = "1.1.0"
+h264-reader = "0.10.0"
+memchr = "2.8.4"
+openh264 = "0.9.10"
+reed-solomon-simd = "3.1.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+smallvec = "1.16.6"
 system-fonts = "0.1.2"
+thiserror = "2.0.21"
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws-lc-rs"] }
+tokio-util = { version = "0.7.20", features = ["rt"] }
+tracing = { version = "0.1.45", features = ["log"] }
+tracing-subscriber = "0.3.24"
+winit = "0.30.13"
+xkeysym = "0.2.1"
+yuv = "0.8.23"
+zune-core = "0.5.5"
+zune-jpeg = "0.5.17"
+zstd-safe = { version = "8.4.0", default-features = false, features = ["std"] }
+
+[dependencies.softbuffer]
+version = "0.4.8"
+default-features = false
+features = ["x11", "wayland", "x11-dlopen", "wayland-dlopen"]
 
 [dependencies.tokio]
-version = "1.53.3"
+version = "1.54.2"
 features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"]
 
-[dependencies.vnc]
-package = "vnc-rs"
-git = "https://github.com/plos-clan/vnc-rs"
-
-[dependencies.egui]
-version = "0.37.0"
+[dependencies.snow]
+version = "0.10.3"
 default-features = false
-features = ["bytemuck"]
+features = ["std", "use-chacha20poly1305", "use-sha2", "use-curve25519", "use-getrandom"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+socket2 = { version = "0.6.7", features = ["all"] }
+x11rb = "0.14.0"
+zbus-secret-service-keyring-store.version = "1.0.1"
+zbus-secret-service-keyring-store.features = ["rt-tokio-crypto-rust"]
 
 [target.'cfg(windows)'.dependencies]
 windows-native-keyring-store = "1.1.0"
 
 [target.'cfg(windows)'.dependencies.windows-sys]
-version = "0.61.2"
+version = "0.101.0"
 features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    "Win32_Graphics_Dwm",
     "Win32_System_LibraryLoader",
     "Win32_System_Threading",
+    "Win32_UI_Accessibility",
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ]
-
-[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
-zbus-secret-service-keyring-store.version = "1.0.1"
-zbus-secret-service-keyring-store.features = ["rt-tokio-crypto-rust"]

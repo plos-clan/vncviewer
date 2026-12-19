@@ -1,91 +1,149 @@
 use std::num::NonZeroU16;
 
-use egui::{TextEdit, Ui};
+use crate::rfb::{ConnectionRequest, Credentials, PictureMode, Target};
+use egui::{ComboBox, Popup, TextEdit, Ui};
 use keyring_core::{Entry, Error as KeyringError};
 use serde::{Deserialize, Serialize};
-use vnc::Credentials;
-
-use super::connection::ConnectionRequest;
+use winit::dpi::LogicalSize;
 
 const CONNECT_FORM_WIDTH: f32 = 300.0;
 const CREDENTIAL_SERVICE: &str = "vncviewer.connect_form";
 
-#[derive(Clone, Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
 struct ConnectionProfile {
     name: String,
     address: String,
     port: String,
     username: String,
     password: String,
+    #[serde(default)]
+    picture: PictureMode,
 }
 
-impl ConnectionProfile {
-    fn default_name(&self) -> String {
-        let address = self.address.trim();
-        let port = self.port.trim();
-        let username = self.username.trim();
-        let host = match (address.is_empty(), port.is_empty()) {
-            (true, _) => String::new(),
-            (_, true) => address.to_owned(),
-            _ => format!("{address}:{port}"),
-        };
-
-        match (host.is_empty(), username.is_empty()) {
-            (true, true) => String::new(),
-            (true, false) => username.to_owned(),
-            (false, true) => host,
-            (false, false) => format!("{host} ({username})"),
+impl PictureMode {
+    fn caption(self) -> &'static str {
+        match self {
+            Self::Balanced => "Balanced",
+            Self::LowBandwidth => "Low bandwidth",
+            Self::Lossless => "Lossless",
         }
     }
 
-    fn ui(&mut self, ui: &mut Ui) {
+    fn choices(&mut self, ui: &mut Ui) -> bool {
+        for mode in [Self::Balanced, Self::LowBandwidth, Self::Lossless] {
+            let row = ui.selectable_value(self, mode, mode.caption());
+            if ui.is_sizing_pass() && mode == *self {
+                row.request_focus();
+            }
+            if row.clicked() {
+                ui.close();
+                return true;
+            }
+        }
+        false
+    }
+}
+
+impl egui::Widget for &mut PictureMode {
+    fn ui(self, ui: &mut Ui) -> egui::Response {
+        let label = ui.label("Picture quality");
+        let selected = *self;
+        let picker = ComboBox::from_id_salt("picture_quality")
+            .width(ui.available_width())
+            .selected_text(selected.caption());
+        let menu = picker.show_ui(ui, |ui| self.choices(ui));
+        let mut response = menu.response.labelled_by(label.id);
+        if menu.inner == Some(true) {
+            response.request_focus();
+        }
+        if *self != selected {
+            response.mark_changed();
+        }
+        response
+    }
+}
+
+impl ConnectionProfile {
+    fn endpoint(&self) -> (&str, &str, &str) {
+        (self.address.trim(), self.port.trim(), self.username.trim())
+    }
+
+    fn default_name(&self) -> String {
+        let (address, port, user) = self.endpoint();
+        if address.is_empty() {
+            return user.into();
+        }
+        match (port.is_empty(), user.is_empty()) {
+            (true, true) => address.into(),
+            (true, false) => format!("{address} ({user})"),
+            (false, true) => format!("{address}:{port}"),
+            (false, false) => format!("{address}:{port} ({user})"),
+        }
+    }
+
+    fn caption(&self) -> String {
+        match self.name.trim() {
+            "" => self.default_name(),
+            name => name.into(),
+        }
+    }
+
+    fn normalize(&mut self) {
+        for field in [
+            &mut self.name,
+            &mut self.address,
+            &mut self.port,
+            &mut self.username,
+        ] {
+            field.truncate(field.trim_end().len());
+            let leading = field.len() - field.trim_start().len();
+            field.drain(..leading);
+        }
+    }
+
+    fn ui(&mut self, ui: &mut Ui) -> bool {
         let field_width = ui.available_width();
         let height = ui.spacing().interact_size.y;
         let field = |ui: &mut Ui, label, edit| {
             ui.label(label);
-            ui.add_sized([field_width, height], edit);
+            let response = ui.add_sized([field_width, height], edit);
             ui.add_space(4.0);
+            response.gained_focus()
         };
 
-        let name_hint = self.default_name();
-        field(
-            ui,
-            "Name",
-            TextEdit::singleline(&mut self.name).hint_text(name_hint),
-        );
+        let hint = if self.name.is_empty() {
+            self.default_name()
+        } else {
+            String::new()
+        };
+        let name = TextEdit::singleline(&mut self.name).hint_text(hint);
+        field(ui, "Name", name);
 
         let port_width = 82.0;
         let spacing = ui.spacing().item_spacing.x;
         let address_width = field_width - port_width - spacing;
 
+        let address = TextEdit::singleline(&mut self.address);
+        let port = TextEdit::singleline(&mut self.port).hint_text("Port");
+        let column = |ui: &mut Ui, label: &str, width, edit: TextEdit<'_>| {
+            ui.vertical(|ui| {
+                ui.set_width(width);
+                ui.label(label);
+                ui.add_sized([width, height], edit);
+            });
+        };
         ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.set_width(address_width);
-                ui.label("Address");
-                ui.add_sized(
-                    [address_width, height],
-                    TextEdit::singleline(&mut self.address),
-                );
-            });
-            ui.vertical(|ui| {
-                ui.set_width(port_width);
-                ui.label("Port");
-                ui.add_sized(
-                    [port_width, height],
-                    TextEdit::singleline(&mut self.port).hint_text("Port"),
-                );
-            });
-            self.port.retain(|c| c.is_ascii_digit());
+            column(ui, "Address", address_width, address);
+            column(ui, "Port", port_width, port);
         });
+        self.port.retain(|c| c.is_ascii_digit());
         ui.add_space(4.0);
 
-        field(ui, "Username", TextEdit::singleline(&mut self.username));
-        field(
-            ui,
-            "Password",
-            TextEdit::singleline(&mut self.password).password(true),
-        );
+        ui.add(&mut self.picture);
         ui.add_space(4.0);
+        let username = field(ui, "Username", TextEdit::singleline(&mut self.username));
+        let password = TextEdit::singleline(&mut self.password).password(true);
+        field(ui, "Password", password) || username
     }
 }
 
@@ -93,172 +151,167 @@ pub(crate) struct ConnectForm {
     profiles: Vec<ConnectionProfile>,
     selected: Option<usize>,
     current: ConnectionProfile,
+    pub(super) target: Option<Target>,
 }
 
 impl Default for ConnectForm {
     fn default() -> Self {
-        let profiles = match Entry::new(CREDENTIAL_SERVICE, "address_book")
-            .and_then(|entry| entry.get_password())
-        {
-            Ok(secret) => serde_json::from_str(&secret).unwrap_or_else(|e| {
-                tracing::warn!("Failed to load address book: {e}");
-                Vec::new()
-            }),
-            Err(KeyringError::NoEntry | KeyringError::NoDefaultStore) => Vec::new(),
-            Err(e) => {
-                tracing::warn!("Failed to load address book: {e}");
-                Vec::new()
-            }
-        };
-
-        let selected = (!profiles.is_empty()).then_some(0);
-        let current = profiles.first().cloned().unwrap_or(ConnectionProfile {
-            address: "192.168.0.1".to_owned(),
-            port: "5900".to_owned(),
-            ..Default::default()
+        let profiles = Self::load_profiles().unwrap_or_else(|error| {
+            tracing::warn!(%error, "Failed to load address book");
+            Vec::new()
         });
-
+        let current = profiles
+            .first()
+            .cloned()
+            .unwrap_or_else(|| ConnectionProfile {
+                address: "192.168.0.1".into(),
+                port: "5900".into(),
+                ..Default::default()
+            });
         Self {
+            selected: (!profiles.is_empty()).then_some(0),
             profiles,
-            selected,
             current,
+            target: None,
         }
     }
 }
 
 impl ConnectForm {
-    fn save_profiles(&self) {
-        let secret = match serde_json::to_string(&self.profiles) {
+    fn load_profiles() -> Result<Vec<ConnectionProfile>, KeyringError> {
+        let entry = Entry::new(CREDENTIAL_SERVICE, "address_book");
+        let secret = match entry.and_then(|entry| entry.get_password()) {
             Ok(secret) => secret,
-            Err(e) => {
-                tracing::warn!("Failed to save address book: {e}");
-                return;
-            }
+            Err(KeyringError::NoEntry | KeyringError::NoDefaultStore) => return Ok(Vec::new()),
+            Err(error) => return Err(error),
         };
+        serde_json::from_str(&secret)
+            .map_err(|error| KeyringError::BadStoreFormat(error.to_string()))
+    }
 
-        match Entry::new(CREDENTIAL_SERVICE, "address_book")
-            .and_then(|entry| entry.set_password(&secret))
-        {
+    fn save_profiles(&self) {
+        let entry = Entry::new(CREDENTIAL_SERVICE, "address_book");
+        let result = entry.and_then(|entry| {
+            let secret = serde_json::to_string(&self.profiles)
+                .map_err(|error| KeyringError::BadStoreFormat(error.to_string()))?;
+            entry.set_password(&secret)
+        });
+        match result {
             Ok(()) | Err(KeyringError::NoDefaultStore) => {}
-            Err(e) => tracing::warn!("Failed to save address book: {e}"),
+            Err(error) => tracing::warn!(%error, "Failed to save address book"),
         }
     }
 
     fn save_current(&mut self) {
-        let profile = ConnectionProfile {
-            name: self.current.name.trim().to_owned(),
-            address: self.current.address.trim().to_owned(),
-            port: self.current.port.trim().to_owned(),
-            username: self.current.username.trim().to_owned(),
-            password: self.current.password.clone(),
-        };
-
-        if let Some(index) = self
-            .selected
-            .take()
-            .filter(|&index| index < self.profiles.len())
-        {
+        self.current.normalize();
+        if self.selected == Some(0) && self.profiles.first() == Some(&self.current) {
+            return;
+        }
+        if let Some(index) = self.selected.take() {
             self.profiles.remove(index);
         }
-
-        self.profiles.retain(|entry| {
-            entry.address != profile.address
-                || entry.port != profile.port
-                || entry.username != profile.username
-        });
-        self.profiles.insert(0, profile.clone());
-        self.current = profile;
+        let current = self.current.endpoint();
+        self.profiles.retain(|entry| entry.endpoint() != current);
+        self.profiles.insert(0, self.current.clone());
         self.selected = Some(0);
         self.save_profiles();
     }
 
-    pub(crate) fn ui(&mut self, ui: &mut Ui) -> Option<ConnectionRequest> {
+    pub(super) fn show(&mut self, ui: &mut Ui) -> (LogicalSize<u32>, Option<ConnectionRequest>) {
+        let frame = egui::Frame::central_panel(ui.style());
+        let form = frame.show(ui, |ui| self.ui(ui));
+        let size = form.response.rect.size().ceil();
+        (LogicalSize::new(size.x as u32, size.y as u32), form.inner)
+    }
+
+    fn ui(&mut self, ui: &mut Ui) -> Option<ConnectionRequest> {
+        let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
+        let submit = enter && !Popup::is_any_open(ui.ctx());
         ui.vertical(|ui| {
             ui.set_width(CONNECT_FORM_WIDTH);
-            self.address_book(ui);
-            self.current.ui(ui);
-            self.submit_button(ui)
+            let chosen = self.address_book(ui);
+            let credentials = self.current.ui(ui);
+            self.update_target(credentials || chosen);
+            let idle = ui.memory(|memory| memory.focused().is_none());
+            self.submit_button(ui, submit && idle && !Popup::is_any_open(ui.ctx()))
         })
         .inner
     }
 
-    fn pick_profile(&self, ui: &mut Ui, width: f32) -> Option<Option<usize>> {
-        let profile_name = |profile: &ConnectionProfile| {
-            let name = profile.name.trim();
-            if name.is_empty() {
-                profile.default_name()
-            } else {
-                name.to_owned()
-            }
+    fn update_target(&mut self, prepare: bool) {
+        let (address, port, _) = self.current.endpoint();
+        let parsed = port
+            .parse::<NonZeroU16>()
+            .ok()
+            .filter(|_| !address.is_empty());
+        let Some(port) = parsed else {
+            self.target = None;
+            return;
         };
-
-        let mut selected = self.selected;
-        let selected_text = selected
-            .and_then(|index| self.profiles.get(index))
-            .map(profile_name)
-            .unwrap_or_else(|| "New connection".to_owned());
-
-        egui::ComboBox::from_id_salt("address_book")
-            .selected_text(selected_text)
-            .width(width)
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut selected, None, "New connection");
-                for (index, profile) in self.profiles.iter().enumerate() {
-                    let name = profile_name(profile);
-                    ui.selectable_value(&mut selected, Some(index), name);
-                }
-            });
-
-        (selected != self.selected).then_some(selected)
+        let unchanged = self
+            .target
+            .as_ref()
+            .is_some_and(|t| t.matches(address, port));
+        if !unchanged {
+            self.target = Some(Target::new(address, port));
+        }
+        if prepare && let Some(target) = &mut self.target {
+            target.prepare();
+        }
     }
 
-    fn address_book(&mut self, ui: &mut Ui) {
-        ui.label("Address Book");
-        let delete_width = ui.spacing().interact_size.y;
-        let (picked, delete) = ui
-            .horizontal(|ui| {
-                let spacing = ui.spacing().item_spacing.x;
-                let width = ui.available_width() - delete_width - spacing;
-                let picked = self.pick_profile(ui, width);
-                let delete_size = egui::Vec2::splat(delete_width);
-                let button = egui::Button::new("\u{00d7}").min_size(delete_size);
-                let delete = ui
-                    .add_enabled(self.selected.is_some(), button)
-                    .on_hover_text("Delete");
-
-                (picked, delete.clicked())
-            })
-            .inner;
-
-        if let Some(picked) = picked {
-            self.selected = picked.filter(|&index| index < self.profiles.len());
-            let profile = self.selected.and_then(|index| self.profiles.get(index));
-            if let Some(profile) = profile {
-                self.current = profile.clone();
-            } else {
-                self.current.name.clear();
+    fn pick_profile(&mut self, ui: &mut Ui, width: f32) -> bool {
+        let mut selected = self.selected;
+        let current = selected.map(|index| self.profiles[index].caption());
+        let caption = current.unwrap_or_else(|| "New connection".into());
+        let picker = ComboBox::from_id_salt("address_book").width(width);
+        let mut chosen = false;
+        picker.selected_text(caption).show_ui(ui, |ui| {
+            ui.selectable_value(&mut selected, None, "New connection");
+            for (index, profile) in self.profiles.iter().enumerate() {
+                let caption = profile.caption();
+                let choice = ui.selectable_value(&mut selected, Some(index), caption);
+                chosen |= choice.clicked();
             }
+        });
+        if selected == self.selected {
+            return chosen;
         }
+        self.target = None;
+        self.selected = selected;
+        match selected {
+            Some(index) => self.current.clone_from(&self.profiles[index]),
+            None => self.current.name.clear(),
+        }
+        chosen
+    }
 
-        if delete
-            && let Some(index) = self
-                .selected
-                .take()
-                .filter(|&index| index < self.profiles.len())
+    fn address_book(&mut self, ui: &mut Ui) -> bool {
+        ui.label("Address Book");
+        let mut chosen = false;
+        let delete = ui.horizontal(|ui| {
+            let side = ui.spacing().interact_size.y;
+            let width = ui.available_width() - side - ui.spacing().item_spacing.x;
+            chosen = self.pick_profile(ui, width);
+            let button = egui::Button::new("×").min_size(egui::Vec2::splat(side));
+            ui.add_enabled(self.selected.is_some(), button)
+                .on_hover_text("Delete")
+                .clicked()
+        });
+        if delete.inner
+            && let Some(index) = self.selected.take()
         {
+            self.target = None;
             self.profiles.remove(index);
             self.current.name.clear();
             self.save_profiles();
         }
-
         ui.add_space(4.0);
+        chosen && !delete.inner
     }
 
-    fn submit_button(&mut self, ui: &mut Ui) -> Option<ConnectionRequest> {
-        let has_address = !self.current.address.trim().is_empty();
-        let port = self.current.port.trim().parse::<NonZeroU16>().ok();
-        let can_connect = has_address && port.is_some();
-        let enter_pressed = ui.input(|input| input.key_pressed(egui::Key::Enter));
+    fn submit_button(&mut self, ui: &mut Ui, submit: bool) -> Option<ConnectionRequest> {
+        let can_connect = self.target.is_some();
         let height = ui.spacing().interact_size.y + 4.0;
         let original_name = self
             .selected
@@ -268,30 +321,36 @@ impl ConnectForm {
         let rename_pending = self.current.name.trim() != original_name;
 
         let label = if rename_pending { "Save" } else { "Connect" };
-        let button_response = ui.add_enabled_ui(can_connect, |ui| {
-            ui.add_sized([ui.available_width(), height], egui::Button::new(label))
-        });
-
-        let clicked = button_response.inner.clicked();
-        if !can_connect || !(clicked || enter_pressed) {
+        let size = egui::vec2(ui.available_width(), height);
+        let button = egui::Button::new(label).min_size(size);
+        let response = ui.add_enabled(can_connect, button);
+        let preparing = response.gained_focus() || response.is_pointer_button_down_on();
+        if !rename_pending
+            && preparing
+            && let Some(target) = &mut self.target
+        {
+            target.prepare();
+        }
+        if !response.clicked() && !submit {
             return None;
         }
-
-        let port = port?;
+        let target = self.target.take()?;
         self.save_current();
         if rename_pending {
             return None;
         }
 
-        let has_username = !self.current.username.is_empty();
-        let has_password = !self.current.password.is_empty();
-        let username = has_username.then(|| self.current.username.clone());
-        let password = has_password.then(|| self.current.password.clone());
-
-        Some(ConnectionRequest {
-            address: self.current.address.clone(),
-            port,
-            credentials: Credentials::new(username, password),
-        })
+        let profile = &self.current;
+        let value = |text: &String| (!text.is_empty()).then(|| text.clone());
+        let credentials = Credentials {
+            username: value(&profile.username),
+            password: value(&profile.password),
+        };
+        let request = ConnectionRequest {
+            target,
+            credentials,
+            picture: profile.picture,
+        };
+        Some(request)
     }
 }

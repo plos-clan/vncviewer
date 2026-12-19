@@ -1,111 +1,87 @@
-use tokio::sync::mpsc::Sender;
-use vnc::{ClientMouseEvent, X11Event};
+use egui::emath::RectTransform;
+use egui::{Event, PointerButton, Pos2, Vec2};
 
-use egui::{Rect, Response, Ui, Widget};
+use crate::rfb::{Pointer, PointerInput};
 
-pub(crate) struct VncViewer<'a> {
-    pub(crate) texture: &'a egui::TextureHandle,
-    pub(crate) latest_mouse_event: &'a mut ClientMouseEvent,
-    pub(crate) input_tx: &'a Sender<X11Event>,
+pub(super) struct VncViewer {
+    #[cfg(windows)]
+    _grab: crate::window::KeyboardGrab,
+    pub(super) transform: RectTransform,
+    pub(super) position: Option<Pos2>,
 }
 
-impl<'a> VncViewer<'a> {
-    fn calculate_button_mask(&self, input: &egui::InputState) -> u8 {
-        let mut button_mask = 0;
-
-        button_mask |= if input.pointer.primary_down() { 1 } else { 0 };
-        button_mask |= if input.pointer.middle_down() { 2 } else { 0 };
-        button_mask |= if input.pointer.secondary_down() { 4 } else { 0 };
-
-        button_mask
+impl VncViewer {
+    pub(super) fn new(transform: RectTransform) -> Self {
+        Self {
+            #[cfg(windows)]
+            _grab: crate::window::KeyboardGrab::install(),
+            transform,
+            position: None,
+        }
     }
 
-    fn calculate_image_rect(&self, outer_rect: Rect) -> Rect {
-        let outer_size = outer_rect.size();
-        let image_aspect_ratio = self.texture.aspect_ratio();
-
-        let inner_size = if image_aspect_ratio > outer_rect.aspect_ratio() {
-            egui::vec2(outer_size.x, outer_size.x / image_aspect_ratio)
-        } else {
-            egui::vec2(outer_size.y * image_aspect_ratio, outer_size.y)
-        };
-
-        Rect::from_center_size(outer_rect.center(), inner_size)
-    }
-
-    fn handle_mouse_input(&mut self, input: &egui::InputState, response: &Response) {
-        if !response.hovered() && !response.dragged() {
-            return;
-        }
-
-        let Some(mouse_pos) = input.pointer.hover_pos() else {
-            return;
-        };
-
-        let image_rect = self.calculate_image_rect(response.rect);
-
-        if !image_rect.contains(mouse_pos) {
-            return;
-        }
-
-        let relative_pos = (
-            (mouse_pos.x - image_rect.min.x) / image_rect.width(),
-            (mouse_pos.y - image_rect.min.y) / image_rect.height(),
-        );
-
-        let remote_size = self.texture.size_vec2();
-        let remote_pos = (
-            (relative_pos.0 * remote_size.x) as u16,
-            (relative_pos.1 * remote_size.y) as u16,
-        );
-
-        let send_pointer_event = |buttons| {
-            let mouse_event = ClientMouseEvent {
-                position_x: remote_pos.0,
-                position_y: remote_pos.1,
-                buttons,
+    pub(super) fn pointer(&mut self, input: &mut impl PointerInput, event: &Event) -> bool {
+        let held = input.pointer().map_or(0, |pointer| pointer.buttons);
+        if let Event::MouseWheel { delta, .. } = *event {
+            let Some(pos) = self.position else {
+                return false;
             };
-
-            if let Err(e) = self.input_tx.try_send(X11Event::PointerEvent(mouse_event)) {
-                tracing::error!("Failed to send mouse event: {}", e);
+            if !self.transform.from().contains(pos) || delta.y == 0.0 {
+                return false;
             }
-        };
-
-        let buttons = self.calculate_button_mask(input);
-        let mouse_event = ClientMouseEvent {
-            position_x: remote_pos.0,
-            position_y: remote_pos.1,
-            buttons,
-        };
-
-        if mouse_event != *self.latest_mouse_event {
-            *self.latest_mouse_event = mouse_event.clone();
-            send_pointer_event(buttons);
+            let button = if delta.y > 0.0 { 8 } else { 16 };
+            let mut pointer = self.remote_pointer(pos, held | button);
+            input.set_pointer(pointer);
+            pointer.buttons = held;
+            input.set_pointer(pointer);
+            return false;
         }
-
-        for event in &input.raw.events {
-            if let egui::Event::MouseWheel { delta, .. } = event {
-                if delta.y == 0.0 {
-                    continue;
-                }
-
-                let scroll_button = if delta.y > 0.0 { 8 } else { 16 };
-                send_pointer_event(buttons | scroll_button);
-                send_pointer_event(buttons);
+        let (position, buttons) = match *event {
+            Event::PointerMoved(position) if self.position == Some(position) => return true,
+            Event::PointerMoved(position) => (position, Some(held)),
+            Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                ..
+            } => (pos, Self::buttons(held, button, pressed)),
+            Event::PointerGone => {
+                self.position = None;
+                input.release_buttons();
+                return false;
             }
+            _ => return false,
+        };
+        let Some(buttons) = buttons else { return false };
+        self.position = Some(position);
+        if held == 0 && !self.transform.from().contains(position) {
+            return false;
         }
+        input.set_pointer(self.remote_pointer(position, buttons));
+        true
     }
-}
 
-impl<'a> Widget for VncViewer<'a> {
-    fn ui(mut self, ui: &mut Ui) -> Response {
-        let scene = egui::Sense::click_and_drag();
-        let (rect, response) = ui.allocate_exact_size(ui.available_size(), scene);
+    fn buttons(held: u8, button: PointerButton, pressed: bool) -> Option<u8> {
+        let mask = match button {
+            PointerButton::Primary => 1,
+            PointerButton::Middle => 2,
+            PointerButton::Secondary => 4,
+            _ => return None,
+        };
+        if !pressed && held & mask == 0 {
+            return None;
+        }
+        Some(if pressed { held | mask } else { held & !mask })
+    }
 
-        let image_rect = self.calculate_image_rect(rect);
-        egui::Image::new(self.texture).paint_at(ui, image_rect);
-        ui.ctx().input(|i| self.handle_mouse_input(i, &response));
-
-        response
+    fn remote_pointer(&self, position: Pos2, buttons: u8) -> Pointer {
+        let pixel = self.transform.transform_pos_clamped(position);
+        let last = self.transform.to().max - Vec2::splat(1.0);
+        let position = pixel.min(last);
+        Pointer {
+            x: position.x as u16,
+            y: position.y as u16,
+            buttons,
+        }
     }
 }

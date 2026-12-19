@@ -1,14 +1,13 @@
-#![allow(unsafe_op_in_unsafe_fn)]
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod client;
-mod egui;
-mod platform;
+mod frame;
+mod gui;
+mod render;
+mod rfb;
+mod window;
 
-use crate::egui::EguiMq;
 use client::Stage;
-use miniquad::conf::{Conf, LinuxBackend, Platform};
-use miniquad::window;
 use tracing::Level;
 
 fn main() {
@@ -32,7 +31,7 @@ fn main() {
         Err(e) => tracing::warn!("Failed to initialize Windows credential store: {e}"),
     }
 
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[cfg(target_os = "linux")]
     match zbus_secret_service_keyring_store::Store::new() {
         Ok(store) => keyring_core::set_default_store(store),
         Err(e) => tracing::warn!("Failed to initialize Secret Service credential store: {e}"),
@@ -43,28 +42,7 @@ fn main() {
         .build()
         .unwrap();
 
-    let rt_handle = rt.handle().clone();
+    let _runtime = rt.enter();
 
-    let platform = Platform {
-        linux_backend: LinuxBackend::WaylandWithX11Fallback,
-        ..Default::default()
-    };
-    let conf = Conf {
-        window_title: "VNC Viewer".into(),
-        high_dpi: true,
-        sample_count: 0,
-        window_resizable: false,
-        platform,
-        ..Default::default()
-    };
-
-    miniquad::start(conf, move || {
-        let egui_mq = EguiMq::new(window::new_rendering_backend());
-        egui_mq.ctx.set_zoom_factor(window::dpi_scale());
-        egui_mq
-            .ctx
-            .options_mut(|options| options.zoom_with_keyboard = false);
-
-        Box::new(Stage::new(egui_mq, rt_handle.clone()))
-    });
+    Stage::run();
 }

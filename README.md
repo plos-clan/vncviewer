@@ -1,6 +1,6 @@
 # VNC Viewer
 
-A simple VNC viewer built with egui and miniquad.
+A simple VNC viewer built with egui, winit and softbuffer.
 
 It connects to a VNC server, displays the remote desktop, and sends basic input back to the server.
 
