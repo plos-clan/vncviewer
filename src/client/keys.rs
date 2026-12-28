@@ -1,6 +1,6 @@
 use smallvec::SmallVec;
 use winit::event::KeyEvent;
-use winit::keyboard::{Key, KeyCode, KeyLocation, NamedKey, NativeKey, PhysicalKey};
+use winit::keyboard::{Key, KeyCode, KeyLocation, NamedKey, NativeKey::Xkb, PhysicalKey};
 use xkeysym::Keysym;
 
 use crate::rfb::{Input, KeyStroke};
@@ -12,6 +12,24 @@ pub(super) struct Keys {
 }
 
 impl Keys {
+    pub fn pastes(&self, event: &KeyEvent) -> bool {
+        if !event.state.is_pressed() || event.repeat {
+            return false;
+        }
+        let held = |key| self.held.iter().any(|&(_, symbol)| symbol == key);
+        match event.logical_key.as_ref() {
+            Key::Named(NamedKey::Paste) => true,
+            Key::Named(NamedKey::Insert) => {
+                let shift = [Keysym::Shift_L, Keysym::Shift_R];
+                shift.into_iter().any(held)
+            }
+            Key::Character(c) if c.eq_ignore_ascii_case("v") => {
+                held(Keysym::Control_L) || held(Keysym::Control_R)
+            }
+            _ => false,
+        }
+    }
+
     pub(super) fn handle(&mut self, event: &KeyEvent, input: &mut Input) {
         let key = event.physical_key;
         let index = self.held.iter().position(|&(code, _)| code == key);
@@ -84,7 +102,7 @@ impl Keys {
             return Some(symbol);
         }
         match key {
-            Key::Unidentified(NativeKey::Xkb(code)) if *code != 0 => Some(Keysym::new(*code)),
+            Key::Unidentified(Xkb(code)) if *code != 0 => Some(Keysym::new(*code)),
             Key::Named(named) => Self::named(*named),
             _ => None,
         }
@@ -204,6 +222,7 @@ impl Keys {
             PageUp => Keysym::Page_Up,
             PageDown => Keysym::Page_Down,
             Insert => Keysym::Insert,
+            Paste => Keysym::XF86_Paste,
             Delete => Keysym::Delete,
             ContextMenu => Keysym::Menu,
             Pause => Keysym::Pause,

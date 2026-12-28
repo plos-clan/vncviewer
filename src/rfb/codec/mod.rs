@@ -4,17 +4,19 @@ mod stream;
 mod tight;
 mod zrle;
 
-use super::VncError;
 use super::framebuffer::{Batch, Framebuffer};
 use super::memory::{Buffer, PayloadRead};
 use super::protocol::{Compression, FrameRequest, Image, Rectangle};
+use super::{RfbResult, VncError};
 use bytes::Buf;
+pub(super) use stream::Envelope;
 use tokio::io::AsyncReadExt;
 
 pub(super) enum Path<'a> {
     Ordered(&'a (dyn Fn(FrameRequest) + Sync)),
     Media,
     Preview,
+    Replay,
 }
 
 impl Path<'_> {
@@ -22,7 +24,7 @@ impl Path<'_> {
         match image {
             Image::Zrle(..) => matches!(self, Self::Ordered(_)),
             Image::ResetVideo => !still && matches!(self, Self::Ordered(_)),
-            Image::Video(_) => !still,
+            Image::Video(_) => !still && !matches!(self, Self::Replay),
             _ => true,
         }
     }
@@ -43,13 +45,13 @@ pub(super) struct Codecs {
     video: h264::Video,
     scratch: Scratch,
     streams: [Streams; 2],
-    planar: stream::Planar,
+    zstd: stream::ZstdFrame,
 }
 
 impl Default for Codecs {
     fn default() -> Self {
         Self {
-            planar: stream::Planar::default(),
+            zstd: stream::ZstdFrame::default(),
             video: h264::Video::default(),
             scratch: Scratch::default(),
             streams: [Compression::Zlib, Compression::Zstd].map(|codec| Streams {
@@ -66,7 +68,7 @@ impl Codecs {
         frame: &mut Framebuffer,
         mut data: &[u8],
         path: Path<'_>,
-    ) -> Result<(), VncError> {
+    ) -> RfbResult<()> {
         if data.len() < 4 || data.get_u16() != 0 {
             return Err(VncError::InvalidImageData);
         }
@@ -87,7 +89,7 @@ impl Codecs {
         input: &mut impl PayloadRead,
         count: u16,
         path: Path<'_>,
-    ) -> Result<(), VncError> {
+    ) -> RfbResult<()> {
         let ordered = matches!(path, Path::Ordered(_));
         let preview = matches!(path, Path::Preview);
         let mut still = preview;
@@ -95,8 +97,21 @@ impl Codecs {
         let mut tail = None;
         for index in 0..count {
             let rect = Rectangle::read(input, frame.size).await?;
+            let replay_start = index == 0 && matches!(path, Path::Replay);
+            if replay_start && !matches!(rect, Rectangle::Copy { .. }) {
+                return Err(VncError::InvalidImageData);
+            }
+            if let Rectangle::Overlay { rect, generation } = rect {
+                if count != 1 {
+                    return Err(VncError::InvalidImageData);
+                }
+                let target = frame.overlay(rect, generation)?;
+                self.planar(target, input).await?;
+                break;
+            }
             if let Rectangle::Page(page) = rect {
-                if index != 0 || preview || count < 2 {
+                let paged = ordered || matches!(path, Path::Media);
+                if !paged || index != 0 || count < 2 {
                     return Err(VncError::InvalidImageData);
                 }
                 frame.begin(Batch::Page(page), count)?;
@@ -142,25 +157,30 @@ impl Codecs {
         Ok(())
     }
 
+    async fn planar(
+        &mut self,
+        target: super::framebuffer::Raster<'_>,
+        reader: &mut impl PayloadRead,
+    ) -> RfbResult<()> {
+        let length = reader.read_u32().await? as usize;
+        let data = reader.payload(length, &mut self.scratch.payload).await?;
+        let planes = self.scratch.filtered.writable(target.size.area() * 3)?;
+        self.zstd.planar(data, planes, target)
+    }
+
     async fn decode(
         &mut self,
         frame: &mut Framebuffer,
         image: Image,
         reader: &mut impl PayloadRead,
-    ) -> Result<(), VncError> {
+    ) -> RfbResult<()> {
         let scratch = &mut self.scratch;
         match image {
             Image::ResetVideo => {
                 self.video.reset();
                 Ok(())
             }
-            Image::Planar(rect) => {
-                let length = reader.read_u32().await? as usize;
-                let data = reader.payload(length, &mut scratch.payload).await?;
-                let target = frame.raster(rect)?;
-                let planes = scratch.filtered.writable(rect.size.area() * 3)?;
-                self.planar.decode(data, planes, target)
-            }
+            Image::Planar(rect) => self.planar(frame.raster(rect)?, reader).await,
             Image::Raw(rect) => {
                 let target = frame.raster(rect)?;
                 let bytes = bytemuck::cast_slice_mut(target.pixels);
@@ -183,5 +203,35 @@ impl Codecs {
                 stream.decode_zrle(data, frame.raster(rect)?, &mut scratch.filtered)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frame::{ImageSize, Pixel, Rect};
+
+    #[tokio::test]
+    async fn replay_applies_copies_in_order_before_publication() {
+        let size = ImageSize::new(3, 1).unwrap();
+        let mut frame = Framebuffer::new(size);
+        let mut codecs = Codecs::default();
+        let seed = frame.raster(Rect::from(size)).unwrap();
+        seed.pixels[0] = Pixel([19, 30, 42, 255]);
+        let original = frame.finish().unwrap().unwrap().pixels;
+        for x in [1u8, 2] {
+            let mut packet = vec![0, 0, 0, 1];
+            let coordinates = [0, x, 0, 0, 0, 1, 0, 1];
+            let copy = [0, 0, 0, 1, 0, x - 1, 0, 0];
+            packet.extend(coordinates);
+            packet.extend(copy);
+            codecs
+                .datagram(&mut frame, &packet, Path::Replay)
+                .await
+                .unwrap();
+        }
+        let published = frame.finish().unwrap().unwrap();
+        assert!(published.pixels.iter().all(|p| p.0 == original[0].0));
+        assert_ne!(original[1].0, original[0].0);
     }
 }

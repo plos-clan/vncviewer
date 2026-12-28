@@ -1,88 +1,136 @@
+use std::time::Instant;
+
 use winit::dpi::LogicalSize;
 use winit::event::WindowEvent;
-use winit::window::Fullscreen;
+use winit::window::Fullscreen::Borderless;
 
 use super::connect::ConnectForm;
-use super::session::{Action, VncSession};
+use super::session::{Action, Route, VncSession};
 use crate::gui::Gui;
+use crate::render::Painter;
 use crate::window::{self, EventHandler, Layout, Window};
 
 pub(crate) struct Stage {
-    gui: Gui,
-    connect_form: ConnectForm,
-    vnc: Option<VncSession>,
+    gui: Option<Gui>,
+    painter: Painter,
+    form: ConnectForm,
+    session: Option<VncSession>,
 }
 
 impl Stage {
     pub(crate) fn run() {
         let ctx = Gui::context();
-        let mut connect_form = ConnectForm::default();
+        let mut form = ConnectForm::default();
         let mut size = LogicalSize::default();
-        let output = ctx.run_ui(Default::default(), |ui| {
-            size = connect_form.show(ui).0;
-        });
-        window::run(size, move |window| Self {
-            gui: Gui::new(window, ctx, output.textures_delta),
-            connect_form,
-            vnc: None,
+        let output = ctx.run_ui(Default::default(), |ui| size = form.show(ui).0);
+        let seed = (ctx, output.textures_delta);
+        window::run(size, move |window| {
+            let painter = Painter::new(window.native.clone()).expect("software surface");
+            let gui = Some(Gui::new(window, Some(seed)));
+            Self {
+                gui,
+                painter,
+                form,
+                session: None,
+            }
         });
     }
 
     fn draw_form(&mut self, window: &mut Window) {
-        let (size, request) = self
-            .gui
-            .run_ui(window, None, |ui| self.connect_form.show(ui));
-        window.set_layout(Layout::Fixed(size));
+        let gui = self.gui.get_or_insert_with(|| Gui::new(window, None));
+        let form = gui.run(window, |ui| self.form.show(ui));
+        let request = form.and_then(|(size, request)| {
+            window.set_layout(Layout::Fixed(size));
+            request
+        });
+        self.painter
+            .paint(window.size.into(), None, Some(&gui.layer));
         let Some(request) = request else { return };
+        self.hide(window);
         let proxy = window.proxy.clone();
         let connection = request.open(move || {
             let _ = proxy.send_event(window::Wake::Frame);
         });
-        self.vnc = Some(VncSession::new(connection, &self.gui.ctx));
+        self.session = Some(VncSession::new(connection, window));
+    }
+
+    fn hide(&mut self, window: &Window) {
+        if self.gui.take().is_some() {
+            window.native.set_ime_allowed(false);
+            window.native.set_cursor(winit::window::CursorIcon::Default);
+        }
+    }
+
+    fn apply(&mut self, action: Action, window: &Window) {
+        let fullscreen = match action {
+            Action::None => return,
+            Action::Disconnect => {
+                self.session = None;
+                self.hide(window);
+                window.native.request_redraw();
+                None
+            }
+            Action::Fullscreen(enabled) => enabled.then_some(Borderless(None)),
+        };
+        window.native.set_fullscreen(fullscreen);
     }
 }
 
 impl EventHandler for Stage {
     fn draw(&mut self, window: &mut Window) {
-        let Some(session) = &mut self.vnc else {
+        let Some(session) = &mut self.session else {
             return self.draw_form(window);
         };
         let desktop = session.present(window);
-        let action = self.gui.run_ui(window, desktop, |ui| session.show(ui));
-        let fullscreen = match action {
-            Action::None => return,
-            Action::Disconnect => {
-                self.vnc = None;
-                window.native.request_redraw();
-                None
+        let mut action = Action::None;
+        if session.local() {
+            let gui = self.gui.get_or_insert_with(|| Gui::new(window, None));
+            action = gui.run(window, |ui| session.show(ui)).unwrap_or_default();
+            if !session.local() {
+                self.hide(window);
             }
-            Action::Fullscreen(enabled) => enabled.then_some(Fullscreen::Borderless(None)),
-        };
-        window.native.set_fullscreen(fullscreen);
+        } else if desktop.is_none() {
+            return;
+        }
+        let layer = self.gui.as_ref().map(|g| &g.layer);
+        self.painter.paint(window.size.into(), desktop, layer);
+        self.apply(action, window);
     }
 
     fn input(&mut self, window: &Window, event: &WindowEvent) {
-        if let Some(session) = &mut self.vnc
-            && session.input(&self.gui.ctx, event)
-        {
-            return;
+        if let Some(session) = &mut self.session {
+            match session.input(window, event) {
+                Route::Desktop => return,
+                Route::Menu => {
+                    let mut gui = Gui::new(window, None);
+                    session.menu_position = Some(gui.anchor(window));
+                    window.native.request_redraw();
+                    self.gui = Some(gui);
+                    return;
+                }
+                Route::Local => {}
+            }
         }
-        self.gui.input(window, event, |ctx, event| {
-            self.vnc.as_mut().is_some_and(|vnc| vnc.pointer(ctx, event))
-        });
+        if let Some(gui) = &mut self.gui {
+            gui.input(window, event);
+        }
     }
 
-    fn flush_input(&mut self) {
-        if let Some(session) = &mut self.vnc {
-            session.connection.input.flush_samples();
+    fn flush_input(&mut self) -> Option<Instant> {
+        self.session.as_mut()?.flush()
+    }
+
+    fn clipboard_changed(&mut self) {
+        if let Some(session) = &mut self.session {
+            session.clipboard.refresh();
         }
     }
 
     fn set_visible(&mut self, visible: bool) {
-        if let Some(session) = &mut self.vnc {
-            session.connection.set_visible(visible);
+        if let Some(session) = &mut self.session {
+            session.set_visible(visible);
         } else if !visible {
-            self.connect_form.target = None;
+            self.form.target = None;
         }
     }
 }

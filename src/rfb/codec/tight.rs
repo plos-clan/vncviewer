@@ -7,9 +7,9 @@ use super::Scratch;
 use super::color::Packing;
 use super::stream::Inflater;
 use crate::frame::{Pixel, Rect};
-use crate::rfb::VncError;
 use crate::rfb::framebuffer::{Framebuffer, Raster};
 use crate::rfb::memory::PayloadRead;
+use crate::rfb::{RfbResult, VncError};
 
 pub(super) struct Decoder<'a> {
     pub streams: &'a mut [Inflater; 4],
@@ -22,7 +22,7 @@ impl Decoder<'_> {
         input: &mut impl PayloadRead,
         frame: &mut Framebuffer,
         rect: Rect,
-    ) -> Result<(), VncError> {
+    ) -> RfbResult<()> {
         let control = input.read_u8().await?;
         for (index, stream) in self.streams.iter_mut().enumerate() {
             if control & (1 << index) != 0 {
@@ -37,7 +37,7 @@ impl Decoder<'_> {
         self.basic(mode, input, frame, rect).await
     }
 
-    fn jpeg(data: &[u8], target: Raster<'_>) -> Result<(), VncError> {
+    fn jpeg(data: &[u8], target: Raster<'_>) -> RfbResult<()> {
         let [width, height] = target.size.dimensions();
         let options = DecoderOptions::default()
             .set_max_width(width)
@@ -63,12 +63,11 @@ impl Decoder<'_> {
         input: &mut impl PayloadRead,
         frame: &mut Framebuffer,
         rect: Rect,
-    ) -> Result<(), VncError> {
+    ) -> RfbResult<()> {
         if control == 8 {
             let mut color = [0u8; 3];
             input.read_exact(bytemuck::bytes_of_mut(&mut color)).await?;
-            frame.fill(rect, color.into());
-            return Ok(());
+            return frame.fill(rect, color.into());
         }
         if control > 7 {
             return Err(VncError::InvalidImageData);
@@ -104,7 +103,7 @@ impl Decoder<'_> {
         target: Raster<'_>,
         stream: usize,
         input: &mut impl PayloadRead,
-    ) -> Result<(), VncError> {
+    ) -> RfbResult<()> {
         let colors = usize::from(input.read_u8().await?) + 1;
         let mut samples = [[0u8; 3]; 256];
         let samples = &mut samples[..colors];
@@ -136,7 +135,7 @@ impl Decoder<'_> {
         input: &mut impl PayloadRead,
         stream: usize,
         length: usize,
-    ) -> Result<&[u8], VncError> {
+    ) -> RfbResult<&[u8]> {
         let target = self.scratch.filtered.writable(length)?;
         if length < 12 {
             input.read_exact(target).await?;
@@ -162,20 +161,20 @@ impl Decoder<'_> {
         let rows = rest.chunks_exact_mut(width);
         for (row, output) in samples.chunks_exact(width).zip(rows) {
             let mut left = [0; 3];
-            let mut corner = [0; 4];
+            let mut corner = Pixel([0; 4]);
             let neighbors = previous.iter().zip(row);
             for ((above, delta), pixel) in neighbors.zip(output.iter_mut()) {
-                left = Self::predict(left, corner, above.0, *delta);
-                corner = above.0;
+                left = Self::predict(left, corner, *above, *delta);
+                corner = *above;
                 *pixel = left.into();
             }
             previous = output;
         }
     }
 
-    fn predict(left: [u8; 3], corner: [u8; 4], above: [u8; 4], delta: [u8; 3]) -> [u8; 3] {
+    fn predict(left: [u8; 3], corner: Pixel, above: Pixel, delta: [u8; 3]) -> [u8; 3] {
         std::array::from_fn(|i| {
-            let slope = i16::from(above[i]) - i16::from(corner[i]);
+            let slope = i16::from(above.0[i]) - i16::from(corner.0[i]);
             let prediction = (i16::from(left[i]) + slope).clamp(0, 255);
             (prediction as u8).wrapping_add(delta[i])
         })

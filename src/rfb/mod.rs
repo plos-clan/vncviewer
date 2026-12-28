@@ -17,3 +17,5 @@ pub(crate) use error::VncError;
 pub(crate) use events::{KeyStroke, Pointer, PointerInput};
 pub(crate) use input::Input;
 pub(crate) use protocol::PictureMode;
+
+type RfbResult<T> = Result<T, VncError>;

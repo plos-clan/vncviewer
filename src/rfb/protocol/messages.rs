@@ -1,7 +1,7 @@
 use crate::frame::ImageSize;
-use crate::rfb::VncError;
 use crate::rfb::events::{InputEvent, KeyStroke};
 use crate::rfb::memory::{TEXT_BYTES, TextRead};
+use crate::rfb::{RfbResult, VncError};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 #[derive(Clone, Copy)]
@@ -74,7 +74,7 @@ impl InputEvent {
     pub(in crate::rfb) async fn write(
         self,
         writer: &mut (impl AsyncWrite + Unpin),
-    ) -> Result<(), VncError> {
+    ) -> RfbResult<()> {
         match self {
             Self::Key(stroke) => writer.write_all(stroke.encode(&mut [0; 16])).await?,
             Self::Motion {
@@ -97,8 +97,10 @@ impl InputEvent {
             }
             Self::Clipboard(text) => {
                 let mut header = [6, 0, 0, 0, 0, 0, 0, 0];
-                let length = u32::try_from(text.len()).map_err(|_| VncError::ResourceLimit)?;
-                header[4..8].copy_from_slice(&length.to_be_bytes());
+                let Ok(length) = u32::try_from(text.len()) else {
+                    return Err(VncError::ResourceLimit);
+                };
+                header[4..].copy_from_slice(&length.to_be_bytes());
                 writer.write_all(&header).await?;
                 writer.write_all(text.as_bytes()).await?;
             }
@@ -113,7 +115,7 @@ pub struct Fence {
 }
 
 impl Fence {
-    async fn read(reader: &mut (impl AsyncRead + Unpin)) -> Result<Self, VncError> {
+    async fn read(reader: &mut (impl AsyncRead + Unpin)) -> RfbResult<Self> {
         let mut packet = [0; 73];
         packet[0] = 248;
         reader.read_exact(&mut packet[1..9]).await?;
@@ -142,6 +144,7 @@ impl Fence {
 pub enum ServerMsg {
     FramebufferUpdate(u16),
     Datagram([u8; 32]),
+    Replay { epoch: u64, first: u64, count: u16 },
     EndOfContinuousUpdates,
     Fence(Fence),
     Bell,
@@ -149,7 +152,7 @@ pub enum ServerMsg {
 }
 
 impl ServerMsg {
-    pub async fn read(tag: u8, reader: &mut impl TextRead) -> Result<Self, VncError> {
+    pub async fn read(tag: u8, reader: &mut impl TextRead) -> RfbResult<Self> {
         match tag {
             0 => {
                 reader.read_u8().await?;
@@ -165,6 +168,11 @@ impl ServerMsg {
                 reader.read_exact(&mut offer).await?;
                 Ok(Self::Datagram(offer))
             }
+            251 => Ok(Self::Replay {
+                epoch: reader.read_u64().await?,
+                first: reader.read_u64().await?,
+                count: reader.read_u16().await?,
+            }),
             150 => Ok(Self::EndOfContinuousUpdates),
             248 => Fence::read(reader).await.map(Self::Fence),
             _ => Err(VncError::WrongServerMessage),

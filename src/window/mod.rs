@@ -1,3 +1,4 @@
+mod clipboard;
 mod layout;
 #[cfg(windows)]
 mod shortcuts;
@@ -11,13 +12,15 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use winit::application::ApplicationHandler;
-use winit::dpi::{LogicalSize, PhysicalSize};
-use winit::event::{StartCause, WindowEvent};
+use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
+use winit::event::WindowEvent;
+use winit::event_loop::OwnedDisplayHandle;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 #[cfg(target_os = "linux")]
 use winit::raw_window_handle::HasWindowHandle;
 use winit::window::{Window as NativeWindow, WindowId};
 
+pub(crate) use clipboard::Clipboard;
 pub(crate) use layout::Layout;
 #[cfg(windows)]
 pub(crate) use shortcuts::KeyboardGrab;
@@ -25,42 +28,57 @@ pub(crate) use shortcuts::KeyboardGrab;
 pub(crate) trait EventHandler {
     fn draw(&mut self, window: &mut Window);
     fn input(&mut self, window: &Window, event: &WindowEvent);
-    fn flush_input(&mut self);
+    fn flush_input(&mut self) -> Option<Instant>;
+    fn clipboard_changed(&mut self);
     fn set_visible(&mut self, visible: bool);
 }
 
+type WakeProxy = EventLoopProxy<Wake>;
+
 pub(crate) enum Wake {
     Frame,
+    Input,
+    Clipboard,
     Repaint(Instant),
     #[cfg(target_os = "linux")]
     Mapped(bool),
 }
 
 pub(crate) struct Window {
+    #[cfg(any(windows, target_os = "linux"))]
+    _clipboard: Option<clipboard::Listener>,
     #[cfg(target_os = "linux")]
-    _mapping: Option<x11::Mapping>,
+    mapping: Option<x11::Mapping>,
+    pub(crate) display: OwnedDisplayHandle,
     pub(crate) native: Arc<NativeWindow>,
-    pub(crate) proxy: EventLoopProxy<Wake>,
+    pub(crate) proxy: WakeProxy,
     pub(crate) size: PhysicalSize<u32>,
+    pub(crate) pointer: Option<PhysicalPosition<f64>>,
     layout: Layout,
+    pub(crate) repaint_ui: bool,
 }
 
 impl Window {
     fn open(
         event_loop: &ActiveEventLoop,
-        proxy: EventLoopProxy<Wake>,
+        proxy: WakeProxy,
         initial: LogicalSize<u32>,
     ) -> Result<Self, Box<dyn Error>> {
         let native = Arc::new(event_loop.create_window(Layout::attributes(initial))?);
         #[cfg(target_os = "linux")]
         let handle = native.window_handle()?.as_raw();
         Ok(Self {
+            #[cfg(any(windows, target_os = "linux"))]
+            _clipboard: clipboard::Listener::start(&native, &proxy),
             #[cfg(target_os = "linux")]
-            _mapping: x11::Mapping::observe(handle, &proxy),
+            mapping: x11::Mapping::observe(handle, &proxy),
+            display: event_loop.owned_display_handle(),
             size: native.inner_size(),
             native,
             proxy,
+            pointer: None,
             layout: Layout::Fixed(initial),
+            repaint_ui: true,
         })
     }
 
@@ -69,6 +87,7 @@ impl Window {
             return;
         }
         self.size = size;
+        self.repaint_ui = true;
         self.native.request_redraw();
     }
 }
@@ -80,6 +99,7 @@ struct Running<H> {
     window: Window,
     covered: bool,
     mapped: bool,
+    repaint: Option<Instant>,
 }
 
 impl<H: EventHandler> Running<H> {
@@ -107,6 +127,7 @@ impl<H: EventHandler> Running<H> {
         }
         self.handler.flush_input();
         self.handler.draw(window);
+        window.repaint_ui = false;
     }
 }
 
@@ -128,8 +149,40 @@ where
         };
     }
 
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+    #[cfg(target_os = "linux")]
+    fn device_event(
+        &mut self,
+        _: &ActiveEventLoop,
+        id: winit::event::DeviceId,
+        event: winit::event::DeviceEvent,
+    ) {
+        if let Self::Active(app) = self
+            && let Some(x11) = &mut app.window.mapping
+        {
+            x11.device(id, event);
+        }
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        _window: WindowId,
+        event: WindowEvent,
+    ) {
         let Self::Active(app) = self else { return };
+        #[cfg(target_os = "linux")]
+        if let Some(x11) = &mut app.window.mapping
+            && x11.wheel_release(&event)
+        {
+            return;
+        }
+        match event {
+            WindowEvent::CursorMoved { position, .. } => {
+                app.window.pointer = Some(position);
+            }
+            WindowEvent::CursorLeft { .. } => app.window.pointer = None,
+            _ => {}
+        }
         match event {
             WindowEvent::CloseRequested | WindowEvent::Destroyed => event_loop.exit(),
             WindowEvent::RedrawRequested => app.redraw(),
@@ -139,32 +192,33 @@ where
         }
     }
 
-    fn user_event(&mut self, event_loop: &ActiveEventLoop, wake: Wake) {
+    fn user_event(&mut self, _: &ActiveEventLoop, wake: Wake) {
         let Self::Active(app) = self else { return };
-        let deadline = match wake {
+        match wake {
+            Wake::Input => {
+                app.handler.flush_input();
+            }
+            Wake::Clipboard => app.handler.clipboard_changed(),
             #[cfg(target_os = "linux")]
-            Wake::Mapped(mapped) => return app.visibility(mapped, app.covered),
-            Wake::Repaint(deadline) if deadline > Instant::now() => deadline,
-            Wake::Frame | Wake::Repaint(_) => return app.window.native.request_redraw(),
-        };
-        let pending = event_loop.control_flow();
-        if !matches!(pending, ControlFlow::WaitUntil(at) if at <= deadline) {
-            event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+            Wake::Mapped(mapped) => app.visibility(mapped, app.covered),
+            Wake::Frame => app.window.native.request_redraw(),
+            Wake::Repaint(at) => {
+                app.repaint = Some(app.repaint.map_or(at, |pending| pending.min(at)));
+            }
         }
     }
 
-    fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: StartCause) {
-        if let StartCause::ResumeTimeReached { .. } = cause
-            && let Self::Active(app) = self
-        {
-            event_loop.set_control_flow(ControlFlow::Wait);
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let Self::Active(app) = self else { return };
+        let input = app.handler.flush_input();
+        if app.repaint.is_some_and(|at| at <= Instant::now()) {
+            app.repaint = None;
+            app.window.repaint_ui = true;
             app.window.native.request_redraw();
         }
-    }
-
-    fn about_to_wait(&mut self, _: &ActiveEventLoop) {
-        let Self::Active(app) = self else { return };
-        app.handler.flush_input();
+        let deadline = input.into_iter().chain(app.repaint).min();
+        let flow = deadline.map_or(ControlFlow::Wait, ControlFlow::WaitUntil);
+        event_loop.set_control_flow(flow);
         #[cfg(windows)]
         if let Some(visible) = app.occlusion.update(&app.window.native) {
             app.visibility(app.mapped, !visible);
@@ -176,8 +230,15 @@ where
     }
 }
 
-pub(crate) fn run<H: EventHandler>(initial: LogicalSize<u32>, create: impl FnOnce(&Window) -> H) {
-    let event_loop = EventLoop::with_user_event().build().expect("event loop");
+pub(crate) fn run<H, F>(initial: LogicalSize<u32>, create: F)
+where
+    H: EventHandler,
+    F: FnOnce(&Window) -> H,
+{
+    let mut builder = EventLoop::with_user_event();
+    #[cfg(windows)]
+    clipboard::Listener::install(&mut builder);
+    let event_loop = builder.build().expect("event loop");
     let proxy = event_loop.create_proxy();
     let initialize = move |event_loop: &ActiveEventLoop| {
         let window = Window::open(event_loop, proxy, initial).expect("open window");
@@ -188,6 +249,7 @@ pub(crate) fn run<H: EventHandler>(initial: LogicalSize<u32>, create: impl FnOnc
             occlusion: visibility::Occlusion::new(),
             window,
             mapped: true,
+            repaint: None,
             covered: false,
         }
     };

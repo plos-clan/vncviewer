@@ -13,7 +13,7 @@ use tokio_util::either::Either;
 use tracing::{debug, info};
 
 use super::Credentials;
-use crate::rfb::VncError;
+use crate::rfb::{RfbResult, VncError};
 
 #[derive(Debug)]
 struct PeerSignature(WebPkiSupportedAlgorithms);
@@ -64,7 +64,7 @@ enum VeNCryptSubtype {
 }
 
 impl VeNCryptSubtype {
-    async fn negotiate<S>(stream: &mut S) -> Result<Self, VncError>
+    async fn negotiate<S>(stream: &mut S) -> RfbResult<Self>
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
@@ -101,14 +101,14 @@ impl Credentials {
         &self,
         mut stream: S,
         server_name: &str,
-    ) -> Result<VncStream<S>, VncError> {
-        use VeNCryptSubtype::{Plain, TlsNone, TlsPlain, X509None, X509Plain};
+    ) -> RfbResult<VncStream<S>> {
+        use VeNCryptSubtype::{Plain, TlsPlain, X509Plain};
 
         Self::negotiate_version(&mut stream).await?;
         let subtype = VeNCryptSubtype::negotiate(&mut stream).await?;
         let mut stream = match subtype {
             Plain => Either::Left(stream),
-            TlsNone | TlsPlain | X509None | X509Plain => Self::tls(stream, server_name).await?,
+            _ => Self::tls(stream, server_name).await?,
         };
         if matches!(subtype, Plain | TlsPlain | X509Plain) {
             self.write_plain(&mut stream).await?;
@@ -116,9 +116,10 @@ impl Credentials {
         Ok(stream)
     }
 
-    async fn negotiate_version<S: AsyncRead + AsyncWrite + Unpin>(
-        stream: &mut S,
-    ) -> Result<(), VncError> {
+    async fn negotiate_version<S>(stream: &mut S) -> RfbResult<()>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
         let mut version = [0; 2];
         stream.read_exact(&mut version).await?;
         let [major, minor] = version;
@@ -139,7 +140,7 @@ impl Credentials {
     async fn tls<S: AsyncRead + AsyncWrite + Unpin>(
         stream: S,
         server_name: &str,
-    ) -> Result<VncStream<S>, VncError> {
+    ) -> RfbResult<VncStream<S>> {
         let provider = Arc::new(aws_lc_rs::default_provider());
         let verifier = PeerSignature(provider.signature_verification_algorithms);
         let config = ClientConfig::builder_with_provider(provider)
@@ -154,7 +155,7 @@ impl Credentials {
         let stream = connector
             .connect(server_name, stream)
             .await
-            .map_err(|error| VncError::General(format!("TLS handshake failed: {error}")))?;
+            .map_err(|e| VncError::General(format!("TLS handshake failed: {e}")))?;
         Ok(Either::Right(Box::new(stream)))
     }
 }

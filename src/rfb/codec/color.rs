@@ -1,5 +1,5 @@
 use crate::frame::Pixel;
-use crate::rfb::VncError;
+use crate::rfb::{RfbResult, VncError};
 
 impl From<[u8; 3]> for Pixel {
     fn from([r, g, b]: [u8; 3]) -> Self {
@@ -25,7 +25,7 @@ impl Packing {
         palette: &[Pixel],
         input: &[u8],
         target: &mut [Pixel],
-    ) -> Result<(), VncError> {
+    ) -> RfbResult<()> {
         if let Self::Bit = self {
             let &[off, on] = palette else {
                 return Err(VncError::InvalidImageData);

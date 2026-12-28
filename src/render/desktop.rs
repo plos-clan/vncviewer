@@ -1,13 +1,12 @@
-use egui::emath::RectTransform;
-use egui::{Pos2, Rect, Vec2};
+use emath::{Pos2, Rect, RectTransform, Vec2};
 use fast_image_resize::images::{CroppedImageMut, Image, ImageRef};
-use fast_image_resize::{Filter, FilterType, PixelType, ResizeAlg, ResizeOptions};
+use fast_image_resize::{Filter, FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
 
 use super::Canvas;
-use crate::frame::{Damage, Frame};
+use crate::frame::{Damage, Frame, Pixel};
 
 pub(crate) struct Desktop {
-    pub(super) transform: RectTransform,
+    pub(crate) transform: RectTransform,
     frame: Frame,
 }
 
@@ -15,16 +14,13 @@ impl Desktop {
     pub(crate) fn fit(frame: Frame, window: [u32; 2]) -> Self {
         let source = Vec2::from(frame.size.dimensions().map(|n| n as f32));
         let screen = Vec2::from(window.map(|n| n as f32));
-        let fit = source * (screen / source).min_elem();
-        let view = Rect::from_center_size((screen * 0.5).to_pos2(), fit).round();
+        let scale = (screen / source).min_elem();
+        let fit = (source * scale).round().max(Vec2::splat(1.0));
+        let origin = ((screen - fit) * 0.5).round().to_pos2();
+        let view = Rect::from_min_size(origin, fit);
         let remote = Rect::from_min_size(Pos2::ZERO, source);
         let transform = RectTransform::from_to(remote, view);
         Self { transform, frame }
-    }
-
-    pub(crate) fn pointer_transform(&self, density: f32) -> RectTransform {
-        let points = *self.transform.to() / density;
-        RectTransform::from_to(points, *self.transform.from())
     }
 
     pub(super) fn damage(&self, changed: &mut Damage<Rect>, screen: Rect) {
@@ -37,39 +33,62 @@ impl Desktop {
         };
         for region in &self.frame.damage.regions {
             let [x, y] = region.origin.map(f32::from);
-            let [w, h] = region.size.dimensions();
-            let source = Rect::from_min_size(Pos2::new(x, y), Vec2::new(w as f32, h as f32));
+            let size = region.size.dimensions().map(|n| n as f32);
+            let source = Rect::from_min_size(Pos2::new(x, y), size.into());
             let bounds = self.transform.transform_rect(source).expand(pad);
             changed.include(bounds.intersect(visible));
         }
     }
 
-    pub(super) fn paint(&self, canvas: &mut Canvas<'_>, clip: Rect) {
+    pub(super) fn paint(&self, canvas: &mut Canvas<'_>, clip: Rect, fir: &mut Resizer) {
         let dest = self.transform.to().intersect(clip);
         if !dest.is_positive() {
             return;
         }
-        if self.transform.scale() != Vec2::splat(1.0) {
-            return self.resize(canvas, dest);
-        }
-        let [w, _] = self.frame.size.dimensions();
+        let scale = self.transform.scale();
+        let step = if scale == Vec2::splat(1.0) {
+            1
+        } else if scale == Vec2::splat(0.5) {
+            2
+        } else {
+            return self.resize(canvas, dest, fir);
+        };
+        let [stride, _] = self.frame.size.dimensions();
         let offset = dest.min - self.transform.to().min;
-        let first = offset.y as usize * w + offset.x as usize;
+        let first = (offset.y as usize * stride + offset.x as usize) * step;
         let input = &self.frame.pixels[first..];
-        let width = dest.width() as usize;
-        let rows = canvas.rows(dest).zip(input.chunks(w));
-        for (out, row) in rows {
-            let pixels = out.iter_mut().zip(&row[..width]);
-            pixels.for_each(|(dest, pixel)| *dest = u32::from_be_bytes(pixel.0) >> 8);
+        let width = dest.width() as usize * step;
+        for (out, src) in canvas.rows(dest).zip(input.chunks(stride * step)) {
+            let row = &src[..width];
+            if step == 2 {
+                let bottom = &src[stride..stride + width];
+                Self::downsample(out, row, bottom);
+            } else {
+                let pixels = out.iter_mut().zip(row);
+                pixels.for_each(|(dst, pixel)| *dst = u32::from_be_bytes(pixel.0) >> 8);
+            }
         }
     }
 
-    fn resize(&self, canvas: &mut Canvas<'_>, dest: Rect) {
-        let [w, h] = self.frame.size.dimensions();
+    fn downsample(out: &mut [u32], top: &[Pixel], bottom: &[Pixel]) {
+        let pairs = top.as_chunks::<2>().0.iter().zip(bottom.as_chunks::<2>().0);
+        for (dst, ([a, b], [c, d])) in out.iter_mut().zip(pairs) {
+            let average = |i: usize| {
+                let upper = u16::from(a.0[i]) + u16::from(b.0[i]);
+                let lower = u16::from(c.0[i]) + u16::from(d.0[i]);
+                ((upper + lower + 2) / 4) as u8
+            };
+            *dst = u32::from_be_bytes([0, average(0), average(1), average(2)]);
+        }
+    }
+
+    fn resize(&self, canvas: &mut Canvas<'_>, dest: Rect, scaler: &mut Resizer) {
+        let [w, h] = self.frame.size.dimensions().map(|n| n as u32);
         let kind = PixelType::U8x4;
         let data = bytemuck::cast_slice(self.frame.pixels.as_slice());
-        let input = ImageRef::new(w as u32, h as u32, data, kind).expect("desktop pixels");
-        let [cw, ch] = canvas.size;
+        let input = ImageRef::new(w, h, data, kind).expect("desktop pixels");
+        let cw = canvas.bounds.width() as u32;
+        let ch = canvas.bounds.height() as u32;
         let data = bytemuck::cast_slice_mut(canvas.pixels);
         let mut output = Image::from_slice_u8(cw, ch, data, kind).expect("window pixels");
         let [x, y] = [dest.min.x as u32, dest.min.y as u32];
@@ -78,7 +97,7 @@ impl Desktop {
         let region = CroppedImageMut::new(&mut output, x, y, width, height);
         let mut region = region.expect("clipped destination");
         let options = self.sampling(dest);
-        let result = canvas.resizer.resize(&input, &mut region, &options);
+        let result = scaler.resize(&input, &mut region, &options);
         result.expect("valid desktop scale");
         for row in canvas.rows(dest) {
             row.iter_mut().for_each(|p| *p = u32::from_be(*p) >> 8);
@@ -88,12 +107,7 @@ impl Desktop {
     fn algorithm(&self) -> ResizeAlg {
         let scale = self.transform.scale();
         if scale.min_elem() < 0.5 {
-            let coverage = |x: f64| {
-                let right = 0.5 + f64::EPSILON.sqrt();
-                f64::from(right - 1.0 < x && x <= right)
-            };
-            let filter = Filter::new("Area", coverage, 0.5).unwrap();
-            return ResizeAlg::Convolution(FilterType::Custom(filter));
+            return ResizeAlg::Convolution(FilterType::Hamming);
         }
         if scale == scale.round() {
             return ResizeAlg::Nearest;
@@ -101,7 +115,7 @@ impl Desktop {
         const PRECISION: f64 = (1 << 14) as f64;
         let linear = |x: f64| ((1.0 - x.abs()).max(0.0) * PRECISION).round_ties_even();
         let filter = Filter::new("Fixed bilinear", linear, 1.0).unwrap();
-        ResizeAlg::Interpolation(FilterType::Custom(filter))
+        ResizeAlg::Convolution(FilterType::Custom(filter))
     }
 
     fn sampling(&self, dest: Rect) -> ResizeOptions {

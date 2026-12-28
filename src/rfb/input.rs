@@ -1,16 +1,21 @@
 use bytes::BufMut;
+use smallvec::SmallVec;
 use std::collections::VecDeque;
+use std::future::poll_fn;
+use std::io;
 use std::mem;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, Weak};
+use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncWrite, AsyncWriteExt, BufWriter};
 use tokio::sync::{Notify, oneshot, watch};
 
-use super::VncError;
 use super::events::{InputEvent, KeyStroke, Pointer, PointerInput};
 use super::memory::TEXT_BYTES;
 use super::protocol::{PacketSink, UpdateCommand};
+use super::{RfbResult, VncError};
 use xkeysym::Keysym;
 
 const INPUT_BYTES: usize = TEXT_BYTES * 2;
@@ -27,6 +32,7 @@ pub(crate) struct Input {
     overflow: Option<oneshot::Sender<()>>,
     samples: Samples,
     pointer: Option<Pointer>,
+    deferred: Option<SmallVec<[InputEvent; 4]>>,
 }
 
 #[derive(Default)]
@@ -112,7 +118,7 @@ impl History {
 }
 
 impl Backlog {
-    fn push(&mut self, event: InputEvent) -> Result<(), VncError> {
+    fn push(&mut self, event: InputEvent) -> RfbResult<()> {
         let payload = match &event {
             InputEvent::Clipboard(text) => text.capacity(),
             _ => 0,
@@ -127,7 +133,7 @@ impl Backlog {
         Ok(())
     }
 
-    fn motion(&mut self, point: Pointer) -> Result<(), VncError> {
+    fn motion(&mut self, point: Pointer) -> RfbResult<()> {
         let history = &mut self.history;
         let serial = history.confirmed_at.map(|_| {
             history.motion += 1;
@@ -144,9 +150,9 @@ impl Backlog {
 }
 
 enum Batch {
-    Wait,
-    Pending(Instant),
-    Send(usize),
+    Events(usize),
+    Tap { packet: [u8; 16], written: usize },
+    Empty,
 }
 
 impl InputQueue {
@@ -178,7 +184,16 @@ impl InputQueue {
     }
 
     pub fn packet(&self, mut buf: &mut [u8]) -> usize {
-        let backlog = self.backlog.lock().unwrap();
+        let mut backlog = self.backlog.lock().unwrap();
+        if backlog.history.can_repeat()
+            && let Some(repeat) = backlog.pending.take()
+            && Instant::now() < repeat.expires
+        {
+            let event = InputEvent::Key(KeyStroke::Tap(repeat.key));
+            if backlog.push(event).is_ok() {
+                self.ready.notify_one();
+            }
+        }
         let history = &backlog.history;
         if history.edges.is_empty() && history.position.is_none() {
             return 0;
@@ -198,63 +213,85 @@ impl InputQueue {
         capacity - buf.len()
     }
 
-    fn take(&self, batch: &mut Vec<InputEvent>) -> Batch {
+    fn take<W: AsyncWrite + Unpin>(
+        &self,
+        cx: &mut Context<'_>,
+        writer: &mut W,
+        batch: &mut Vec<InputEvent>,
+    ) -> Poll<io::Result<Batch>> {
         let mut backlog = self.backlog.lock().unwrap();
-        let sample = backlog
-            .pending
-            .take()
-            .filter(|r| Instant::now() < r.expires);
-        if let Some(sample) = sample {
-            let event = InputEvent::Key(KeyStroke::Tap(sample.key));
-            if backlog.push(event).is_ok() {
-                self.datagram.notify_one();
-            }
+        if !backlog.events.is_empty() {
+            mem::swap(batch, &mut backlog.events);
+            return Poll::Ready(Ok(Batch::Events(backlog.used)));
         }
-        if backlog.events.is_empty() {
-            return Batch::Wait;
+        let Some(repeat) = &backlog.pending else {
+            return Poll::Ready(Ok(Batch::Empty));
+        };
+        if Instant::now() >= repeat.expires {
+            backlog.pending = None;
+            return Poll::Ready(Ok(Batch::Empty));
         }
-        let replaceable = matches!(backlog.events.as_slice(), [InputEvent::Motion { .. }]);
-        let deadline = backlog.history.confirmed_at.map(|at| at + GRACE);
-        if replaceable
-            && let Some(due) = deadline
-            && due > Instant::now()
-        {
-            return Batch::Pending(due);
+        let tap = KeyStroke::Tap(repeat.key);
+        let mut packet = [0; 16];
+        let bytes = tap.encode(&mut packet);
+        let written = ready!(Pin::new(writer).poll_write(cx, bytes))?;
+        if written == 0 {
+            return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
         }
-        mem::swap(batch, &mut backlog.events);
-        Batch::Send(backlog.used)
+        backlog.pending = None;
+        backlog.history.record(&InputEvent::Key(tap));
+        drop(backlog);
+        self.datagram.notify_one();
+        Poll::Ready(Ok(Batch::Tap { packet, written }))
     }
 
-    fn publish(&self, samples: Samples, ordered: Option<InputEvent>) -> Result<(), VncError> {
+    async fn wait(&self) {
+        loop {
+            let ready = self.ready.notified();
+            let due = {
+                let backlog = self.backlog.lock().unwrap();
+                if backlog.pending.is_some() {
+                    return;
+                }
+                let events = backlog.events.as_slice();
+                match (events, backlog.history.confirmed_at) {
+                    ([], _) => None,
+                    ([InputEvent::Motion { .. }], Some(at)) => Some(at),
+                    _ => return,
+                }
+            };
+            let Some(at) = due else {
+                ready.await;
+                continue;
+            };
+            let deadline = at + GRACE;
+            if Instant::now() >= deadline {
+                return;
+            }
+            let _ = tokio::time::timeout_at(deadline.into(), ready).await;
+        }
+    }
+
+    fn publish(
+        &self,
+        samples: Samples,
+        events: impl IntoIterator<Item = InputEvent>,
+    ) -> RfbResult<()> {
         let mut backlog = self.backlog.lock().unwrap();
-        let reliable = ordered.is_some();
-        let wake = backlog.events.is_empty() || reliable || samples.repeat.is_some();
-        let mut immediate = samples.motion.is_some() || reliable;
-        if immediate {
+        if let Some(point) = samples.motion {
+            backlog.motion(point)?;
+        }
+        backlog.pending = samples.repeat;
+        for event in events {
             backlog.pending = None;
-        }
-        if let Some(pointer) = samples.motion {
-            backlog.motion(pointer)?;
-        }
-        if let Some(event) = ordered {
-            backlog.push(event)?;
-        } else if let Some(repeat) = samples.repeat.filter(|r| Instant::now() < r.expires) {
-            if backlog.history.can_repeat() {
-                backlog.pending = None;
-                backlog.push(InputEvent::Key(KeyStroke::Tap(repeat.key)))?;
-                immediate = true;
-            } else {
-                backlog.pending = Some(repeat);
+            match event {
+                InputEvent::Motion { point, .. } => backlog.motion(point)?,
+                edge => backlog.push(edge)?,
             }
         }
-        let notify = wake && (!backlog.events.is_empty() || backlog.pending.is_some());
         drop(backlog);
-        if immediate {
-            self.datagram.notify_one();
-        }
-        if notify {
-            self.ready.notify_one();
-        }
+        self.datagram.notify_one();
+        self.ready.notify_one();
         Ok(())
     }
 }
@@ -267,6 +304,7 @@ impl Input {
             overflow: Some(overflow),
             samples: Samples::default(),
             pointer: None,
+            deferred: None,
         };
         let receiver = InputReceiver {
             queue,
@@ -283,7 +321,7 @@ impl Input {
                     expires: Instant::now() + GRACE,
                 });
             }
-            _ => self.publish(Some(InputEvent::Key(stroke))),
+            _ => self.publish(InputEvent::Key(stroke)),
         }
     }
 
@@ -296,25 +334,53 @@ impl Input {
     }
 
     pub(crate) fn flush_samples(&mut self) {
-        if self.samples.motion.is_some() || self.samples.repeat.is_some() {
-            self.publish(None);
-        }
-    }
-
-    pub(crate) fn copy_text(&mut self, text: Arc<String>) {
-        if text.len() > TEXT_BYTES {
-            self.close_on_overflow();
+        if self.deferred.is_some() {
             return;
         }
-        self.publish(Some(InputEvent::Clipboard(text)));
+        if self.samples.motion.is_some() || self.samples.repeat.is_some() {
+            let samples = mem::take(&mut self.samples);
+            self.send(samples, []);
+        }
     }
 
-    fn publish(&mut self, ordered: Option<InputEvent>) {
+    pub(crate) fn defer(&mut self) {
+        self.flush_samples();
+        self.deferred.get_or_insert_default();
+    }
+
+    pub(crate) fn resume(&mut self, text: Option<Arc<String>>) {
+        let text = text.filter(|s| s.len() <= TEXT_BYTES);
+        let clipboard = text.map(InputEvent::Clipboard);
+        if let Some(pending) = self.deferred.take() {
+            let batch = clipboard.into_iter().chain(pending);
+            self.send(Samples::default(), batch);
+        } else if let Some(event) = clipboard {
+            self.publish(event);
+        }
+    }
+
+    fn publish(&mut self, event: InputEvent) {
         let samples = mem::take(&mut self.samples);
+        let Some(deferred) = &mut self.deferred else {
+            return self.send(samples, [event]);
+        };
+        if size_of_val(deferred.as_slice()) >= INPUT_BYTES {
+            return self.close_on_overflow();
+        }
+        if let Some(point) = samples.motion {
+            deferred.push(InputEvent::Motion {
+                point,
+                serial: None,
+            });
+        }
+        deferred.push(event);
+    }
+
+    fn send(&mut self, samples: Samples, events: impl IntoIterator<Item = InputEvent>) {
         let Some(queue) = self.queue.upgrade() else {
             return;
         };
-        if queue.publish(samples, ordered).is_err() {
+        if queue.publish(samples, events).is_err() {
             self.close_on_overflow();
         }
     }
@@ -340,7 +406,7 @@ impl PointerInput for Input {
         if pointer.buttons == previous.map_or(0, |sample| sample.buttons) {
             self.samples.motion = Some(pointer);
         } else {
-            self.publish(Some(InputEvent::Buttons(pointer)));
+            self.publish(InputEvent::Buttons(pointer));
         }
     }
 }
@@ -348,14 +414,14 @@ impl PointerInput for Input {
 impl InputReceiver {
     pub(super) async fn write_to<W: AsyncWrite + Unpin>(
         mut self,
-        writer: Arc<tokio::sync::Mutex<W>>,
+        writer: Arc<tokio::sync::Mutex<BufWriter<W>>>,
         updates: Arc<impl UpdateSource>,
-    ) -> Result<(), VncError> {
+    ) -> RfbResult<()> {
         let mut receipts = self.queue.receipts.subscribe();
         loop {
             tokio::select! {
                 biased;
-                bytes = self.next_batch() => self.send_batch(&writer, bytes).await?,
+                () = self.queue.wait() => self.send_batch(&writer).await?,
                 request = updates.next_request() => writer.send(&request.packet()).await?,
                 Ok(()) = receipts.changed() => {
                     let packet = *receipts.borrow_and_update();
@@ -367,31 +433,82 @@ impl InputReceiver {
 
     async fn send_batch<W: AsyncWrite + Unpin>(
         &mut self,
-        writer: &tokio::sync::Mutex<W>,
-        bytes: usize,
-    ) -> Result<(), VncError> {
+        writer: &tokio::sync::Mutex<BufWriter<W>>,
+    ) -> RfbResult<()> {
         let mut writer = writer.lock().await;
-        for event in self.batch.drain(..) {
-            event.write(&mut *writer).await?;
-        }
+        let batch = poll_fn(|cx| self.queue.take(cx, writer.get_mut(), &mut self.batch));
+        let bytes = match batch.await? {
+            Batch::Empty => return Ok(()),
+            Batch::Tap { packet, written } => {
+                writer.write_all(&packet[written..]).await?;
+                0
+            }
+            Batch::Events(bytes) => {
+                for event in self.batch.drain(..) {
+                    event.write(&mut *writer).await?;
+                }
+                bytes
+            }
+        };
         writer.flush().await?;
         drop(writer);
-        self.queue.backlog.lock().unwrap().used -= bytes;
+        if bytes > 0 {
+            self.queue.backlog.lock().unwrap().used -= bytes;
+        }
         Ok(())
     }
+}
 
-    async fn next_batch(&mut self) -> usize {
-        loop {
-            let notify = self.queue.ready.notified();
-            let batch = self.queue.take(&mut self.batch);
-            if let Batch::Send(bytes) = batch {
-                return bytes;
-            }
-            if let Batch::Pending(due) = batch {
-                let _ = tokio::time::timeout_at(due.into(), notify).await;
-            } else {
-                notify.await;
-            }
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paste_waits_for_text_on_both_transports() {
+        let (mut input, receiver) = Input::channel(oneshot::channel().0);
+        input.defer();
+        input.key(KeyStroke::Tap(Keysym::v));
+        let point = Pointer {
+            x: 12,
+            y: 43,
+            buttons: 1,
+        };
+        input.set_pointer(point);
+        input.key(KeyStroke::Up(Keysym::Control_L));
+        let queue = &receiver.queue;
+        assert_eq!(queue.packet(&mut [0; 128]), 0);
+        assert!(queue.backlog.lock().unwrap().events.is_empty());
+        let text = Arc::new(String::from("pasted"));
+        input.resume(Some(text.clone()));
+        let expected = [
+            InputEvent::Clipboard(text),
+            InputEvent::Key(KeyStroke::Tap(Keysym::v)),
+            InputEvent::Buttons(point),
+            InputEvent::Key(KeyStroke::Up(Keysym::Control_L)),
+        ];
+        let backlog = queue.backlog.lock().unwrap();
+        assert_eq!(backlog.events, expected);
+        assert_eq!(backlog.history.end, 5);
+        assert_eq!(backlog.history.edges.len(), 4);
+    }
+
+    #[test]
+    fn cancelled_read_releases_input_without_stale_repeats() {
+        let (mut input, receiver) = Input::channel(oneshot::channel().0);
+        input.defer();
+        input.key(KeyStroke::Tap(Keysym::v));
+        input.key(KeyStroke::Repeat(Keysym::v));
+        input.flush_samples();
+        input.cancel_repeat(Keysym::v);
+        input.resume(None);
+        input.flush_samples();
+        input.key(KeyStroke::Up(Keysym::Control_L));
+        let expected = [
+            InputEvent::Key(KeyStroke::Tap(Keysym::v)),
+            InputEvent::Key(KeyStroke::Up(Keysym::Control_L)),
+        ];
+        let backlog = receiver.queue.backlog.lock().unwrap();
+        assert_eq!(backlog.events, expected);
+        assert!(backlog.pending.is_none());
     }
 }

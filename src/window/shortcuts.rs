@@ -27,14 +27,14 @@ impl KeyboardGrab {
         Self(hook)
     }
 
-    unsafe extern "system" fn filter(code: i32, message: WPARAM, data: LPARAM) -> LRESULT {
+    unsafe extern "system" fn filter(code: i32, msg: WPARAM, data: LPARAM) -> LRESULT {
         if code == HC_ACTION as i32 {
             let key = unsafe { &*(data as *const KBDLLHOOKSTRUCT) };
             if Self::forward_shortcut(key) {
                 return 1;
             }
         }
-        unsafe { CallNextHookEx(null_mut(), code, message, data) }
+        unsafe { CallNextHookEx(null_mut(), code, msg, data) }
     }
 
     fn forward_shortcut(key: &KBDLLHOOKSTRUCT) -> bool {

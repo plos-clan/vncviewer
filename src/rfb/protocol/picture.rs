@@ -2,13 +2,11 @@ use bytes::BufMut;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
-use super::encoding::{
-    CONTINUOUS_UPDATES, COPY_RECT, DESKTOP_SIZE, FENCE, H264, LAST_RECT, PAGE, PLANAR, RAW, TIGHT,
-    TIGHT_ZSTD, ZRLE, ZSTD_RLE,
-};
+use super::encoding::{CONTINUOUS_UPDATES, COPY_RECT, DESKTOP_SIZE, FENCE, LAST_RECT};
+use super::encoding::{H264, PAGE, PLANAR, RAW, TIGHT, TIGHT_ZSTD, ZRLE, ZSTD_RLE};
 use super::{FrameRequest, UpdateCommand};
 use crate::frame::ImageSize;
-use crate::rfb::VncError;
+use crate::rfb::RfbResult;
 use crate::rfb::memory::TextRead;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -21,7 +19,7 @@ pub(crate) enum PictureMode {
 
 impl PictureMode {
     const ENCODINGS: [i32; 13] = [
-        i32::from_be_bytes(*b"VDG4"),
+        i32::from_be_bytes(*b"VDG5"),
         PAGE,
         PLANAR,
         COPY_RECT,
@@ -42,7 +40,7 @@ impl PictureMode {
     pub(in crate::rfb) async fn initialize(
         self,
         stream: &mut (impl TextRead + AsyncWrite),
-    ) -> Result<ImageSize, VncError> {
+    ) -> RfbResult<ImageSize> {
         stream.write_u8(1).await?;
         stream.flush().await?;
         let screen = ImageSize::server_init(stream).await?;

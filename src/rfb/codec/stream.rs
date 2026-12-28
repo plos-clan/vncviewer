@@ -1,11 +1,13 @@
 use std::io::{self, Read};
 
 use flate2::{Decompress, FlushDecompress};
-use zstd_safe::{DCtx, DParameter, InBuffer, OutBuffer, ResetDirective};
+use zstd_safe::{
+    DCtx, DParameter, InBuffer, OutBuffer, ResetDirective, find_frame_compressed_size,
+};
 
-use crate::rfb::VncError;
 use crate::rfb::framebuffer::Raster;
 use crate::rfb::protocol::Compression;
+use crate::rfb::{RfbResult, VncError};
 
 pub(super) enum Inflater {
     New(Compression),
@@ -103,16 +105,11 @@ impl Read for Block<'_> {
 }
 
 #[derive(Default)]
-pub(super) struct Planar(Option<DCtx<'static>>);
+pub(super) struct ZstdFrame(Option<DCtx<'static>>);
 
-impl Planar {
-    pub(super) fn decode(
-        &mut self,
-        data: &[u8],
-        planes: &mut [u8],
-        target: Raster<'_>,
-    ) -> Result<(), VncError> {
-        let size = zstd_safe::find_frame_compressed_size(data).map_err(Inflater::invalid)?;
+impl ZstdFrame {
+    fn decompress(&mut self, data: &[u8], output: &mut [u8]) -> RfbResult<()> {
+        let size = find_frame_compressed_size(data).map_err(Inflater::invalid)?;
         if size != data.len() {
             return Err(VncError::InvalidImageData);
         }
@@ -120,10 +117,20 @@ impl Planar {
             Some(codec) => codec,
             None => self.0.insert(Inflater::context()?),
         };
-        let written = codec.decompress(planes, data).map_err(Inflater::invalid)?;
-        if written != planes.len() {
+        let written = codec.decompress(output, data).map_err(Inflater::invalid)?;
+        if written != output.len() {
             return Err(VncError::InvalidImageData);
         }
+        Ok(())
+    }
+
+    pub(super) fn planar(
+        &mut self,
+        data: &[u8],
+        planes: &mut [u8],
+        target: Raster<'_>,
+    ) -> RfbResult<()> {
+        self.decompress(data, planes)?;
         let count = target.pixels.len();
         let (green, chroma) = planes.split_at(count);
         let (red, blue) = chroma.split_at(count);
@@ -135,5 +142,47 @@ impl Planar {
             *pixel = [r.wrapping_add(g), g, b.wrapping_add(g)].into();
         }
         Ok(())
+    }
+}
+
+#[derive(Default)]
+pub(in crate::rfb) struct Envelope {
+    codec: ZstdFrame,
+    buffer: super::Buffer,
+}
+
+impl Envelope {
+    pub fn unpack<'a>(&'a mut self, data: &'a [u8]) -> RfbResult<&'a [u8]> {
+        if data.first() == Some(&0) {
+            return Ok(data);
+        }
+        let size = zstd_safe::get_frame_content_size(data)
+            .ok()
+            .flatten()
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or(VncError::InvalidImageData)?;
+        let output = self.buffer.writable(size)?;
+        self.codec.decompress(data, output)?;
+        Ok(output)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn envelopes_accept_only_one_complete_frame() {
+        let mut envelope = Envelope::default();
+        let data = [0u8; 2048];
+        let raw = envelope.unpack(&data).unwrap();
+        assert_eq!(raw.as_ptr(), data.as_ptr());
+        let mut encoded = [0; 128];
+        let size = zstd_safe::compress(&mut encoded[..], &data, 3).unwrap();
+        let packed = &encoded[..size];
+        assert_eq!(envelope.unpack(packed).unwrap(), data);
+        assert!(envelope.unpack(&packed[..size - 1]).is_err());
+        assert!(envelope.unpack(&encoded[..size + 1]).is_err());
+        assert_eq!(envelope.unpack(packed).unwrap(), data);
     }
 }

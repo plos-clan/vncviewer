@@ -1,17 +1,18 @@
+use bytemuck::allocation::try_zeroed_vec;
 use std::num::NonZeroU16;
 
 use tokio::io::AsyncReadExt;
 
 use crate::frame::{ImageSize, Pixel, Rect};
-use crate::rfb::VncError;
 use crate::rfb::memory::{BUFFER_BYTES, METADATA_BYTES, TextRead};
+use crate::rfb::{RfbResult, VncError};
 
 impl Rect {
     pub(in crate::rfb) fn within(
         origin: [u16; 2],
         size: ImageSize,
         screen: ImageSize,
-    ) -> Result<Self, VncError> {
+    ) -> RfbResult<Self> {
         let [x, y] = origin.map(usize::from);
         let [w, h] = size.dimensions();
         let [width, height] = screen.dimensions();
@@ -23,7 +24,7 @@ impl Rect {
 }
 
 impl ImageSize {
-    pub(in crate::rfb) async fn server_init(stream: &mut impl TextRead) -> Result<Self, VncError> {
+    pub(super) async fn server_init(stream: &mut impl TextRead) -> RfbResult<Self> {
         let width = stream.read_u16().await?;
         let height = stream.read_u16().await?;
         let screen = Self::new(width, height)?;
@@ -33,7 +34,7 @@ impl ImageSize {
         Ok(screen)
     }
 
-    pub(in crate::rfb) fn new(width: u16, height: u16) -> Result<Self, VncError> {
+    pub(in crate::rfb) fn new(width: u16, height: u16) -> RfbResult<Self> {
         let width = NonZeroU16::new(width).ok_or(VncError::InvalidImageData)?;
         let height = NonZeroU16::new(height).ok_or(VncError::InvalidImageData)?;
         let size = Self([width, height]);
@@ -43,7 +44,7 @@ impl ImageSize {
         Ok(size)
     }
 
-    pub(in crate::rfb) fn pixels(self) -> Result<Vec<Pixel>, VncError> {
-        bytemuck::allocation::try_zeroed_vec(self.area()).map_err(|_| VncError::ResourceLimit)
+    pub(in crate::rfb) fn pixels(self) -> RfbResult<Vec<Pixel>> {
+        try_zeroed_vec(self.area()).map_err(|_| VncError::ResourceLimit)
     }
 }

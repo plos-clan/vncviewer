@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::Notify;
 
-use super::VncError;
+use super::RfbResult;
 use super::framebuffer::Framebuffer;
 use super::input::UpdateSource;
 use super::protocol::{FrameRequest, UpdateCommand};
@@ -16,6 +16,7 @@ pub(super) struct Expired;
 
 #[derive(Default)]
 pub(crate) struct Updates {
+    pub reconnected: bool,
     pub(crate) frame: Option<Frame>,
     pub(crate) text: Option<String>,
     pub(crate) error: Option<String>,
@@ -60,10 +61,11 @@ impl Presentation {
             return None;
         }
         let request = self.request.take()?;
+        use Subscription::{Active, Paused, Ready};
         match (self.subscription, request) {
-            (Subscription::Paused, _) => self.subscription = Subscription::Ready,
-            (Subscription::Ready | Subscription::Active(_), FrameRequest::Incremental(size)) => {
-                self.subscription = Subscription::Active(size);
+            (Paused, _) => self.subscription = Ready,
+            (Ready | Active(_), FrameRequest::Incremental(size)) => {
+                self.subscription = Active(size);
                 return Some(UpdateCommand::Subscribe(size));
             }
             _ => {}
@@ -91,6 +93,7 @@ impl Display {
         let mut state = self.presentation.lock().unwrap();
         let mut next = Self::new(self.repaint.clone());
         let fresh = next.presentation.get_mut().unwrap();
+        fresh.updates.reconnected = true;
         fresh.updates.frame = state.updates.frame.take();
         next
     }
@@ -98,8 +101,12 @@ impl Display {
     pub(super) fn set_visible(&self, visible: bool) -> Result<(), Expired> {
         let mut state = self.presentation.lock().unwrap();
         match (visible, state.hidden_since) {
-            (true, Some(since)) if since.elapsed() >= SESSION_RETENTION => return Err(Expired),
-            (true, Some(_)) => state.hidden_since = None,
+            (true, Some(since)) => {
+                if since.elapsed() >= SESSION_RETENTION {
+                    return Err(Expired);
+                }
+                state.hidden_since = None;
+            }
             (false, None) => state.hidden_since = Some(Instant::now()),
             _ => return Ok(()),
         }
@@ -124,6 +131,7 @@ impl Display {
             state.queued_at = None;
         }
         let updates = Updates {
+            reconnected: std::mem::take(&mut state.updates.reconnected),
             frame: state.updates.frame.as_mut().map(Frame::snapshot),
             text: state.updates.text.take(),
             error: state.updates.error.take(),
@@ -135,11 +143,20 @@ impl Display {
         Ok(updates)
     }
 
-    pub(super) fn commit(&self, desktop: &mut Framebuffer) -> Result<(), VncError> {
-        let mut state = self.presentation.lock().unwrap();
-        if !desktop.finish(&mut state.updates.frame)? {
+    pub(super) fn commit(&self, desktop: &mut Framebuffer) -> RfbResult<()> {
+        let Some(mut frame) = desktop.finish()? else {
             return Ok(());
+        };
+        let mut state = self.presentation.lock().unwrap();
+        let previous = state.updates.frame.take();
+        if let Some(last) = &previous
+            && last.size == frame.size
+        {
+            for &rect in &last.damage.regions {
+                frame.damage.add(rect);
+            }
         }
+        state.updates.frame = Some(frame);
         let first = state.queued_at.is_none();
         if first {
             state.queued_at = Some(Instant::now());
@@ -148,6 +165,7 @@ impl Display {
         let active = matches!(state.subscription, Subscription::Active(_));
         let pause = active && !first && state.waiting(PRESENTATION_TIMEOUT);
         drop(state);
+        drop(previous);
         if pause {
             self.ready.notify_one();
         }
@@ -216,5 +234,46 @@ impl UpdateSource for Display {
                 return command;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frame::{Pixel, Rect};
+
+    #[test]
+    fn restart_reports_the_new_connection_once_without_stale_text() {
+        let display = Display::new(Arc::new(|| {}));
+        display.clipboard(String::from("old"));
+        let next = display.restart();
+        let updates = next.take().ok().unwrap();
+        assert!(updates.reconnected);
+        assert!(updates.text.is_none());
+        assert!(!next.take().ok().unwrap().reconnected);
+    }
+
+    #[test]
+    fn coalescing_keeps_unseen_damage_and_releases_consumed_damage() {
+        let size = ImageSize::new(64, 1).unwrap();
+        let cell = ImageSize::new(1, 1).unwrap();
+        let display = Display::new(Arc::new(|| {}));
+        let mut desktop = Framebuffer::new(size);
+        desktop.fill(size.into(), Pixel([0; 4])).unwrap();
+        display.commit(&mut desktop).unwrap();
+        let initial = display.take().ok().unwrap().frame.unwrap();
+        for x in [1, 61] {
+            let rect = Rect::within([x, 0], cell, size).unwrap();
+            desktop.fill(rect, Pixel([255; 4])).unwrap();
+            display.commit(&mut desktop).unwrap();
+        }
+        let visible = display.take().ok().unwrap().frame.unwrap();
+        assert_eq!(visible.damage.regions.len(), 2);
+        for x in [1, 61] {
+            assert_eq!(initial.pixels[x], Pixel([0; 4]));
+            assert_eq!(visible.pixels[x], Pixel([255; 4]));
+        }
+        let next = display.take().ok().unwrap().frame.unwrap();
+        assert!(next.damage.regions.is_empty());
     }
 }

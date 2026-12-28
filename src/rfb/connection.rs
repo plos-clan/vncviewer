@@ -3,16 +3,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::auth::Greeting;
-use super::codec::{Codecs, Path};
-use super::datagram::{Channel, Order, Receipt, Update};
+use super::codec::{Codecs, Envelope, Path};
+use super::datagram::{Channel, Order, Position, Receipt, Update};
 use super::display::Updates;
 use super::framebuffer::Framebuffer;
 use super::input::InputReceiver;
-use super::memory::PayloadRead;
+use super::memory::{BUFFER_BYTES, Buffer, PayloadRead, ReadAhead};
 use super::protocol::{PacketSink, PictureMode, ServerMsg};
-use super::{Credentials, Display, Input, VncError};
-use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
-use tokio::net::TcpStream;
+use super::{Credentials, Display, Input, RfbResult, VncError};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt, BufWriter};
 use tokio::sync::{Mutex, oneshot};
 use tokio_util::task::AbortOnDropHandle;
 
@@ -33,8 +32,7 @@ impl Prepared {
         port: u16,
         mut claimed: oneshot::Receiver<()>,
     ) -> Option<Greeting> {
-        let socket = TcpStream::connect((address.as_ref(), port)).await.ok()?;
-        let ready = Greeting::read(socket).await.ok()?;
+        let ready = Greeting::connect(&address, port).await.ok()?;
         let mut byte = [0];
         let pending = tokio::select! {
             result = &mut claimed => return result.ok().map(|_| ready),
@@ -70,9 +68,8 @@ impl Target {
             return;
         }
         let (claim, claimed) = oneshot::channel();
-        let address = self.address.clone();
-        let port = self.port.get();
-        let warm = Prepared::wait(address, port, claimed);
+        let warm = Prepared::wait(self.address.clone(), self.port.get(), claimed);
+        tracing::debug!("Starting RFB negotiation before authentication");
         let greeting = tokio::spawn(async move {
             let limit = Duration::from_secs(10);
             tokio::time::timeout(limit, warm).await.ok().flatten()
@@ -83,7 +80,7 @@ impl Target {
         });
     }
 
-    async fn connect(&self, prepared: Option<Prepared>) -> Result<Greeting, VncError> {
+    async fn connect(&self, prepared: Option<Prepared>) -> RfbResult<Greeting> {
         if let Some(slot) = prepared {
             let _ = slot.claim.send(());
             if let Some(ready) = slot.greeting.await? {
@@ -92,8 +89,7 @@ impl Target {
             }
             tracing::info!("Prepared RFB connection expired");
         }
-        let endpoint = (self.address.as_ref(), self.port.get());
-        Greeting::read(TcpStream::connect(endpoint).await?).await
+        Greeting::connect(&self.address, self.port.get()).await
     }
 }
 
@@ -161,7 +157,7 @@ impl Connection {
 }
 
 impl ConnectionRequest {
-    pub(crate) fn open(mut self, repaint: impl Fn() + Send + Sync + 'static) -> Connection {
+    pub fn open(mut self, repaint: impl Fn() + Send + Sync + 'static) -> Connection {
         let display = Display::new(Arc::new(repaint));
         let prepared = self.target.prepared.take();
         Connection::spawn(Arc::new(self), display, prepared)
@@ -172,7 +168,7 @@ impl ConnectionRequest {
         input: InputReceiver,
         display: &Arc<Display>,
         prepared: Option<Prepared>,
-    ) -> Result<(), VncError> {
+    ) -> RfbResult<()> {
         let started = Instant::now();
         let greeting = self.target.connect(prepared).await?;
         let negotiated = started.elapsed();
@@ -197,18 +193,30 @@ impl ConnectionRequest {
         let sending = AbortOnDropHandle::new(tokio::spawn(outgoing));
 
         let mut decoder = Decoder {
-            reader: BufReader::new(reader),
+            reader: ReadAhead::start(reader),
             codecs: Codecs::default(),
+            envelope: Envelope::default(),
             frame: Framebuffer::new(screen),
-            display,
+            display: display.clone(),
             channel,
-            epoch: 0,
-            decoded: 0,
+            position: Position::default(),
         };
-        let receiving = decoder.receive(writer.as_ref());
+        let (cancel, stopped) = oneshot::channel::<()>();
+        let runtime = tokio::runtime::Handle::current();
+        let receiving = tokio::task::spawn_blocking(move || {
+            runtime.block_on(async {
+                tokio::select! {
+                    _ = stopped => Ok(()),
+                    result = decoder.receive(writer.as_ref()) => result,
+                }
+            })
+        });
         tokio::select! {
-            result = receiving => result,
-            result = sending => result?,
+            result = receiving => result?,
+            result = sending => {
+                drop(cancel);
+                result?
+            }
         }
     }
 }
@@ -221,18 +229,18 @@ impl<W: AsyncWrite + Unpin> PacketSink for Mutex<W> {
     }
 }
 
-struct Decoder<'a, R> {
-    reader: R,
+struct Decoder {
+    reader: ReadAhead,
     codecs: Codecs,
+    envelope: Envelope,
     frame: Framebuffer,
-    display: &'a Display,
+    display: Arc<Display>,
     channel: Channel,
-    epoch: u64,
-    decoded: u64,
+    position: Position,
 }
 
-impl<R: PayloadRead> Decoder<'_, R> {
-    async fn receive(&mut self, writer: &impl PacketSink) -> Result<(), VncError> {
+impl Decoder {
+    async fn receive(&mut self, writer: &impl PacketSink) -> RfbResult<()> {
         loop {
             tokio::select! {
                 tag = self.reader.read_u8() => self.dispatch(tag?, writer).await?,
@@ -241,10 +249,15 @@ impl<R: PayloadRead> Decoder<'_, R> {
         }
     }
 
-    async fn dispatch(&mut self, tag: u8, writer: &impl PacketSink) -> Result<(), VncError> {
+    async fn dispatch(&mut self, tag: u8, writer: &impl PacketSink) -> RfbResult<()> {
         use ServerMsg::*;
         match ServerMsg::read(tag, &mut self.reader).await? {
             FramebufferUpdate(count) => self.frame(count).await?,
+            Replay {
+                epoch,
+                first,
+                count,
+            } => self.replay(epoch, first, count).await?,
             Datagram(offer) => self.channel.open(&offer, writer).await?,
             EndOfContinuousUpdates => self.display.end_continuous(self.frame.size),
             ServerCutText(text) => self.display.clipboard(text),
@@ -255,10 +268,10 @@ impl<R: PayloadRead> Decoder<'_, R> {
     }
 
     async fn respond(
-        &self,
+        &mut self,
         mut fence: super::protocol::Fence,
         writer: &impl PacketSink,
-    ) -> Result<(), VncError> {
+    ) -> RfbResult<()> {
         let Some((packet, end)) = fence.reply() else {
             return Ok(());
         };
@@ -269,8 +282,11 @@ impl<R: PayloadRead> Decoder<'_, R> {
         Ok(())
     }
 
-    async fn apply(&mut self, update: Update) -> Result<(), VncError> {
-        if update.epoch != self.epoch {
+    async fn apply(&mut self, update: Update) -> RfbResult<()> {
+        if update.epoch != self.position.epoch {
+            return Ok(());
+        }
+        if update.sequence <= self.position.decoded {
             return Ok(());
         }
         if self.stage(&update).await.is_err() {
@@ -281,34 +297,70 @@ impl<R: PayloadRead> Decoder<'_, R> {
         if update.order != Order::Delivered {
             self.display.commit(&mut self.frame)?;
         }
-        self.channel.receipt(Receipt::Frame(update)).await;
+        self.channel
+            .receipt(Receipt::Frame(update, self.position))
+            .await;
         Ok(())
     }
 
-    async fn stage(&mut self, update: &Update) -> Result<(), VncError> {
+    async fn stage(&mut self, update: &Update) -> RfbResult<()> {
         let sequence = update.sequence;
         let path = match update.order {
             Order::Preview => Path::Preview,
             Order::Independent => Path::Media,
-            _ if sequence != self.decoded + 1 => return Err(VncError::InvalidImageData),
+            _ if sequence != self.position.decoded + 1 => {
+                return Err(VncError::InvalidImageData);
+            }
             Order::Delivered => {
-                self.decoded = sequence;
+                self.position.decoded = sequence;
                 return Ok(());
             }
             Order::Sequential => Path::Media,
         };
-        self.codecs
-            .datagram(&mut self.frame, &update.data, path)
-            .await?;
+        let data = self.envelope.unpack(&update.data)?;
+        self.codecs.datagram(&mut self.frame, data, path).await?;
         if update.order != Order::Preview {
-            self.decoded = sequence;
+            self.position.decoded = sequence;
         }
         Ok(())
     }
 
-    async fn frame(&mut self, count: u16) -> Result<(), VncError> {
-        self.epoch += 1;
-        self.channel.receipt(Receipt::Desktop(self.epoch)).await;
+    async fn replay(&mut self, epoch: u64, first: u64, count: u16) -> RfbResult<()> {
+        if !matches!(self.channel, Channel::Connected { .. }) {
+            return Err(VncError::WrongServerMessage);
+        }
+        let range = self.position.replay(epoch, first, count)?;
+        let decoded = self.position.decoded;
+        let mut buffer = Buffer::default();
+        let mut remaining = BUFFER_BYTES;
+        for sequence in range {
+            let size = self.reader.read_u32().await? as usize;
+            remaining = remaining.checked_sub(size).ok_or(VncError::ResourceLimit)?;
+            let packet = self.reader.payload(size, &mut buffer).await?;
+            if sequence <= decoded {
+                continue;
+            }
+            let data = self.envelope.unpack(packet)?;
+            let extra = data.len().saturating_sub(size);
+            remaining = remaining
+                .checked_sub(extra)
+                .ok_or(VncError::ResourceLimit)?;
+            self.codecs
+                .datagram(&mut self.frame, data, Path::Replay)
+                .await?;
+            self.position.decoded = sequence;
+        }
+        self.advance().await;
+        self.display.commit(&mut self.frame)
+    }
+
+    async fn advance(&mut self) {
+        self.position.epoch += 1;
+        self.channel.receipt(Receipt::Desktop(self.position)).await;
+    }
+
+    async fn frame(&mut self, count: u16) -> RfbResult<()> {
+        self.advance().await;
         let schedule = |request| self.display.schedule(request);
         let path = Path::Ordered(&schedule);
         self.codecs

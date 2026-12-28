@@ -4,9 +4,9 @@ use std::ops::Range;
 use super::color::Packing;
 use super::stream::{Block, Inflater};
 use crate::frame::Pixel;
-use crate::rfb::VncError;
 use crate::rfb::framebuffer::Raster;
 use crate::rfb::memory::Buffer;
+use crate::rfb::{RfbResult, VncError};
 
 const TILE: usize = 64;
 
@@ -17,7 +17,7 @@ struct TileReader<'a> {
 }
 
 impl TileReader<'_> {
-    fn take(&mut self, length: usize) -> Result<&[u8], VncError> {
+    fn take(&mut self, length: usize) -> RfbResult<&[u8]> {
         if self.ready.start + length > self.ready.end {
             self.refill(length)?;
         }
@@ -27,7 +27,7 @@ impl TileReader<'_> {
     }
 
     #[cold]
-    fn refill(&mut self, length: usize) -> Result<(), VncError> {
+    fn refill(&mut self, length: usize) -> RfbResult<()> {
         self.buffer.copy_within(self.ready.clone(), 0);
         self.ready = 0..self.ready.len();
         while self.ready.end < length {
@@ -40,7 +40,7 @@ impl TileReader<'_> {
         Ok(())
     }
 
-    fn colors(&mut self, target: &mut [Pixel]) -> Result<(), VncError> {
+    fn colors(&mut self, target: &mut [Pixel]) -> RfbResult<()> {
         let data = self.take(target.len() * 3)?;
         for (pixel, &rgb) in target.iter_mut().zip(data.as_chunks::<3>().0) {
             *pixel = rgb.into();
@@ -48,7 +48,7 @@ impl TileReader<'_> {
         Ok(())
     }
 
-    fn color(&mut self) -> Result<Pixel, VncError> {
+    fn color(&mut self) -> RfbResult<Pixel> {
         let rgb: [u8; 3] = self.take(3)?.try_into().unwrap();
         Ok(rgb.into())
     }
@@ -60,7 +60,7 @@ impl Inflater {
         input: &[u8],
         target: Raster<'_>,
         scratch: &mut Buffer,
-    ) -> Result<(), VncError> {
+    ) -> RfbResult<()> {
         let mut reader = TileReader {
             block: self.reader(input)?,
             buffer: scratch.writable(TILE * TILE * 3 + 1)?,
@@ -74,7 +74,7 @@ impl Inflater {
         Ok(())
     }
 
-    fn tiles(reader: &mut TileReader<'_>, target: Raster<'_>) -> Result<(), VncError> {
+    fn tiles(reader: &mut TileReader<'_>, target: Raster<'_>) -> RfbResult<()> {
         let [stride, _] = target.size.dimensions();
         let mut palette = [Pixel([0; 4]); 127];
         for band in target.pixels.chunks_mut(stride * TILE) {
@@ -99,7 +99,7 @@ enum Tile<'a> {
 }
 
 impl<'a> Tile<'a> {
-    fn read(reader: &mut TileReader<'_>, palette: &'a mut [Pixel]) -> Result<Self, VncError> {
+    fn read(reader: &mut TileReader<'_>, palette: &'a mut [Pixel]) -> RfbResult<Self> {
         let tag = reader.take(1)?[0];
         match tag {
             0 => return Ok(Self::Raw),
@@ -125,14 +125,14 @@ impl<'a> Tile<'a> {
         reader: &mut TileReader<'_>,
         mut rows: impl Iterator<Item = &'r mut [Pixel]>,
         [width, height]: [usize; 2],
-    ) -> Result<(), VncError> {
+    ) -> RfbResult<()> {
         let palette = match self {
             Self::Raw => return rows.try_for_each(|row| reader.colors(row)),
             Self::Solid(color) => {
                 rows.for_each(|row| row.fill(color));
                 return Ok(());
             }
-            Self::Packed(packing, palette) => return packing.read_tile(reader, rows, palette),
+            Self::Packed(mode, colors) => return mode.read_tile(reader, rows, colors),
             Self::Runs(palette) => palette,
         };
         let mut remaining = width * height;
@@ -156,7 +156,7 @@ impl<'a> Tile<'a> {
         reader: &mut TileReader<'_>,
         palette: Option<&[Pixel]>,
         limit: usize,
-    ) -> Result<(Pixel, usize), VncError> {
+    ) -> RfbResult<(Pixel, usize)> {
         let color = if let Some(colors) = palette {
             let index = reader.take(1)?[0];
             let position = usize::from(index & 127);
@@ -188,7 +188,7 @@ impl Packing {
         reader: &mut TileReader<'_>,
         rows: impl Iterator<Item = &'r mut [Pixel]>,
         palette: &[Pixel],
-    ) -> Result<(), VncError> {
+    ) -> RfbResult<()> {
         for row in rows {
             let packed = reader.take(self.row_bytes(row.len()))?;
             self.expand(palette, packed, row)?;

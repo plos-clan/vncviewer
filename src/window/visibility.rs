@@ -6,7 +6,7 @@ use windows_sys::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
 };
 use windows_sys::Win32::Graphics::Gdi::*;
-use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
+use windows_sys::Win32::UI::Accessibility::{self, HWINEVENTHOOK};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
@@ -31,7 +31,7 @@ impl Occlusion {
             (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
         ];
         let hooks = events.map(|(first, last)| unsafe {
-            SetWinEventHook(
+            Accessibility::SetWinEventHook(
                 first,
                 last,
                 null_mut(),
@@ -100,7 +100,8 @@ impl Occlusion {
         let data = (&raw const coverage) as LPARAM;
         unsafe {
             SetRectRgn(self.remaining, 0, 0, 0, 0);
-            if EnumDisplayMonitors(null_mut(), &client, Some(Coverage::include), data) == 0 {
+            let monitor: MONITORENUMPROC = Some(Coverage::include_monitor);
+            if EnumDisplayMonitors(null_mut(), &client, monitor, data) == 0 {
                 return Some(true);
             }
             EnumWindows(Some(Coverage::subtract), data);
@@ -135,8 +136,11 @@ impl Occlusion {
         }
         let mut alpha = 0;
         let mut flags = 0;
-        let known = unsafe { GetLayeredWindowAttributes(hwnd, null_mut(), &mut alpha, &mut flags) };
-        known != 0 && flags & LWA_COLORKEY == 0 && alpha == u8::MAX
+        unsafe {
+            GetLayeredWindowAttributes(hwnd, null_mut(), &mut alpha, &mut flags) != 0
+                && flags & LWA_COLORKEY == 0
+                && alpha == u8::MAX
+        }
     }
 
     fn outline(&self, hwnd: HWND) -> bool {
@@ -169,7 +173,7 @@ impl Drop for Occlusion {
     fn drop(&mut self) {
         for hook in self.hooks {
             if !hook.is_null() {
-                unsafe { UnhookWinEvent(hook) };
+                unsafe { Accessibility::UnhookWinEvent(hook) };
             }
         }
         for region in [self.remaining, self.cover] {
@@ -186,7 +190,12 @@ struct Coverage<'a> {
 }
 
 impl Coverage<'_> {
-    unsafe extern "system" fn include(_: HMONITOR, _: HDC, area: *mut RECT, data: LPARAM) -> i32 {
+    unsafe extern "system" fn include_monitor(
+        _: HMONITOR,
+        _: HDC,
+        area: *mut RECT,
+        data: LPARAM,
+    ) -> i32 {
         let coverage = unsafe { &*(data as *const Self) };
         let &Occlusion {
             remaining, cover, ..

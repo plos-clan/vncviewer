@@ -1,49 +1,34 @@
-use std::sync::Arc;
+mod fonts;
+mod mesh;
+
 use std::time::Instant;
 
-use egui::FontData;
-use egui::epaint::text::{FontInsert, FontPriority, InsertFontFamily};
-use system_fonts::{FontStyle, FoundFontSource, find_for_system_locale};
-use winit::event::WindowEvent;
+use egui::{Context, Event, Pos2, Rect, TexturesDelta, Vec2};
+use winit::event::{DeviceId, Ime, WindowEvent};
 
-use crate::render::{Desktop, Painter, Scene};
+use crate::render::Overlay;
 use crate::window::{Wake, Window};
+use mesh::Atlas;
 
 pub(crate) struct Gui {
-    pub(crate) ctx: egui::Context,
+    ctx: Context,
+    pub(crate) layer: Overlay,
     state: egui_winit::State,
-    painter: Painter,
-    started: Instant,
+    atlas: Atlas,
+    dirty: bool,
 }
 
 impl Gui {
-    pub(crate) fn context() -> egui::Context {
-        let ctx = egui::Context::default();
+    pub(crate) fn context() -> Context {
+        let ctx = Context::default();
         ctx.options_mut(|options| options.zoom_with_keyboard = false);
-        use FoundFontSource::{Bytes, Path};
-
-        let (_, _, fonts) = find_for_system_locale(FontStyle::Sans);
-        for font in fonts {
-            let data = match font.source {
-                Path(path) => std::fs::read(path).ok().map(FontData::from_owned),
-                Bytes(bytes) => Some(FontData::from_blob(Arc::new(bytes), 0)),
-            };
-            let Some(data) = data else { continue };
-            let family = InsertFontFamily {
-                family: egui::FontFamily::Proportional,
-                priority: FontPriority::Lowest,
-            };
-            let insert = FontInsert {
-                name: font.key,
-                data,
-                families: vec![family],
-            };
-            ctx.add_font(insert);
-        }
+        ctx.set_fonts(fonts::system());
         ctx
     }
 
-    pub(crate) fn new(window: &Window, ctx: egui::Context, fonts: egui::TexturesDelta) -> Self {
+    pub fn new(window: &Window, seed: Option<(Context, TexturesDelta)>) -> Self {
+        let fresh = || (Self::context(), TexturesDelta::default());
+        let (ctx, mut fonts) = seed.unwrap_or_else(fresh);
         let proxy = window.proxy.clone();
         ctx.set_request_repaint_callback(move |info| {
             if let Some(deadline) = Instant::now().checked_add(info.delay) {
@@ -51,7 +36,7 @@ impl Gui {
             }
         });
         let scale = window.native.scale_factor() as f32;
-        let state = egui_winit::State::new(
+        let mut state = egui_winit::State::new(
             ctx.clone(),
             egui::ViewportId::ROOT,
             &window.native,
@@ -59,95 +44,76 @@ impl Gui {
             None,
             None,
         );
-        let painter = Painter::new(window.native.clone(), fonts).expect("create software surface");
+        state.egui_input_mut().focused = window.native.has_focus();
+        let mut atlas = Atlas::default();
+        atlas.update(&mut fonts);
+        atlas.free(&mut fonts);
         Self {
             ctx,
             state,
-            painter,
-            started: Instant::now(),
+            atlas,
+            layer: Overlay::default(),
+            dirty: true,
         }
     }
 
-    pub(crate) fn input(
-        &mut self,
-        window: &Window,
-        event: &WindowEvent,
-        mut pointer: impl FnMut(&egui::Context, &egui::Event) -> bool,
-    ) {
-        use egui::Event::{MouseWheel, PointerButton, PointerGone, PointerMoved};
+    pub fn anchor(&mut self, window: &Window) -> Pos2 {
+        let scale = window.native.scale_factor();
+        if let Some(position) = window.pointer {
+            let motion = WindowEvent::CursorMoved {
+                device_id: DeviceId::dummy(),
+                position,
+            };
+            self.input(window, &motion);
+            let point = position.to_logical::<f32>(scale);
+            return Pos2::new(point.x, point.y);
+        }
+        let size = window.size.to_logical::<f32>(scale);
+        Pos2::new(size.width * 0.5, size.height * 0.5)
+    }
 
-        let motion = matches!(event, WindowEvent::CursorMoved { .. });
-        let entering = motion && !self.state.is_pointer_in_window();
+    pub(crate) fn input(&mut self, window: &Window, event: &WindowEvent) {
         let pending = &mut self.state.egui_input_mut().events;
-        if motion && matches!(pending.last(), Some(PointerMoved(_))) {
+        let motion = matches!(event, WindowEvent::CursorMoved { .. });
+        if motion && matches!(pending.last(), Some(Event::PointerMoved(_))) {
             pending.pop();
         }
-        let start = pending.len();
-        let response = self.state.on_window_event(&window.native, event);
-        for event in &self.state.egui_input().events[start..] {
-            match event {
-                PointerMoved(_) if !entering => {}
-                PointerButton { .. } | PointerGone | MouseWheel { .. } => {}
-                _ => continue,
-            }
-            if pointer(&self.ctx, event) && motion {
-                return;
-            }
+        if matches!(event, WindowEvent::Ime(Ime::Disabled)) {
+            let clear = egui::ImeEvent::Preedit {
+                text: String::new(),
+                active_range_chars: None,
+            };
+            pending.push(Event::Ime(clear));
         }
-        if response.repaint {
+        if self.state.on_window_event(&window.native, event).repaint {
+            self.dirty = true;
             window.native.request_redraw();
         }
     }
 
-    pub(crate) fn run_ui<R: Default>(
+    pub fn run<R>(
         &mut self,
         window: &Window,
-        desktop: Option<Desktop>,
         mut draw: impl FnMut(&mut egui::Ui) -> R,
-    ) -> R {
-        let mut scene = Scene {
-            desktop,
-            density: window.native.scale_factor() as f32,
-            size: window.size.into(),
-            shapes: Vec::new(),
-        };
-        let mut result = R::default();
-        let mut textures = egui::TexturesDelta::default();
-        let size = egui::Vec2::from(scene.size.map(|n| n as f32));
-        let points = size / scene.density;
-        if scene.desktop.is_none() || self.needs_ui(points, scene.density) {
-            let input = self.input_for_frame(points, scene.density);
-            let output = self.ctx.run_ui(input, |ui| result = draw(ui));
-            let platform = output.platform_output;
-            self.state.handle_platform_output(&window.native, platform);
-            scene.density = output.pixels_per_point;
-            scene.shapes = self.ctx.tessellate(output.shapes, scene.density);
-            textures = output.textures_delta;
+    ) -> Option<R> {
+        self.layer.changed = false;
+        if !self.dirty && !window.repaint_ui {
+            return None;
         }
-        if let Err(error) = self.painter.paint(scene, textures) {
-            tracing::error!(%error, "Cannot present software frame");
-        }
+        self.dirty = false;
+        let input = self.state.take_egui_input(&window.native);
+        let mut result = None;
+        let out = self.ctx.run_ui(input, |ui| result = Some(draw(ui)));
+        self.state
+            .handle_platform_output(&window.native, out.platform_output);
+        let density = out.pixels_per_point;
+        let shapes = self.ctx.tessellate(out.shapes, density);
+        let mut textures = out.textures_delta;
+        let size = window.size.cast::<f32>();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(size.width, size.height));
+        self.atlas.update(&mut textures);
+        self.atlas.paint(&mut self.layer, &shapes, screen, density);
+        self.atlas.free(&mut textures);
         result
-    }
-
-    fn needs_ui(&self, points: egui::Vec2, density: f32) -> bool {
-        if !self.state.egui_input().events.is_empty() || self.ctx.has_requested_repaint() {
-            return true;
-        }
-        if self.ctx.pixels_per_point() != density || self.ctx.content_rect().size() != points {
-            return true;
-        }
-        egui::Popup::is_any_open(&self.ctx)
-    }
-
-    fn input_for_frame(&mut self, points: egui::Vec2, scale: f32) -> egui::RawInput {
-        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, points);
-        let input = self.state.egui_input_mut();
-        input.screen_rect = Some(rect);
-        input.time = Some(self.started.elapsed().as_secs_f64());
-        let viewport = input.viewports.entry(input.viewport_id).or_default();
-        viewport.native_pixels_per_point = Some(scale);
-        viewport.inner_rect = Some(rect);
-        input.take()
     }
 }

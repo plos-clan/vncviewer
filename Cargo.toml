@@ -17,11 +17,13 @@ bytemuck = { version = "1.25.2", features = ["derive", "extern_crate_alloc"] }
 des = "0.9.0"
 egui = { version = "0.38.1", default-features = false }
 egui-winit = { version = "0.38.1", default-features = false, features = ["clipboard"] }
+emath = { version = "0.38.1", default-features = false }
 flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs", "runtime_detection"] }
-fast_image_resize = { version = "6.2.0", features = ["only_u8x4"] }
+fast_image_resize = { version = "6.2.0", features = ["only_u8x4", "rayon"] }
 keyring-core = "1.1.0"
 h264-reader = "0.10.0"
 memchr = "2.8.4"
+memmap2 = "0.9.12"
 openh264 = "0.9.10"
 reed-solomon-simd = "3.1.0"
 serde = { version = "1.0.230", features = ["derive"] }
@@ -33,6 +35,7 @@ tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws-
 tokio-util = { version = "0.7.20", features = ["rt"] }
 tracing = { version = "0.1.45", features = ["log"] }
 tracing-subscriber = "0.3.24"
+ttf-parser = { version = "0.25.1", default-features = false, features = ["std"] }
 winit = "0.30.13"
 xkeysym = "0.2.1"
 yuv = "0.8.23"
@@ -55,8 +58,10 @@ default-features = false
 features = ["std", "use-chacha20poly1305", "use-sha2", "use-curve25519", "use-getrandom"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
+smithay-clipboard = "0.7.3"
 socket2 = { version = "0.6.7", features = ["all"] }
-x11rb = "0.14.0"
+x11rb = { version = "0.14.0", features = ["xfixes"] }
+wl-clipboard-rs = "0.9.5"
 zbus-secret-service-keyring-store.version = "1.0.1"
 zbus-secret-service-keyring-store.features = ["rt-tokio-crypto-rust"]
 
@@ -69,6 +74,7 @@ features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Dwm",
+    "Win32_System_DataExchange",
     "Win32_System_LibraryLoader",
     "Win32_System_Threading",
     "Win32_UI_Accessibility",

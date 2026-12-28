@@ -34,7 +34,7 @@ fn main() {
     #[cfg(target_os = "linux")]
     match zbus_secret_service_keyring_store::Store::new() {
         Ok(store) => keyring_core::set_default_store(store),
-        Err(e) => tracing::warn!("Failed to initialize Secret Service credential store: {e}"),
+        Err(e) => tracing::warn!("Cannot open Secret Service store: {e}"),
     }
 
     let rt = tokio::runtime::Builder::new_multi_thread()

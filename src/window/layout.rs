@@ -69,18 +69,18 @@ impl WorkArea {
         })
     }
 
-    fn fit(&self, window: &NativeWindow, desktop: PhysicalSize<u32>) -> PhysicalSize<u32> {
+    fn fit(&self, window: &NativeWindow, image: PhysicalSize<u32>) -> PhysicalSize<u32> {
         let inner = window.inner_size();
         let outer = window.outer_size();
         let border = outer.width.saturating_sub(inner.width);
         let title = outer.height.saturating_sub(inner.height);
         let width = self.size.width.saturating_sub(border);
         let height = self.size.height.saturating_sub(title);
-        let horizontal = width as f64 / desktop.width as f64;
-        let vertical = height as f64 / desktop.height as f64;
+        let horizontal = width as f64 / image.width as f64;
+        let vertical = height as f64 / image.height as f64;
         let scale = horizontal.min(vertical).min(1.0);
         let scaled = |n: u32| ((n as f64 * scale).round() as u32).max(1);
-        let size = PhysicalSize::new(scaled(desktop.width), scaled(desktop.height));
+        let size = PhysicalSize::new(scaled(image.width), scaled(image.height));
         if let Ok(position) = window.outer_position() {
             let right = self.origin.x + width.saturating_sub(size.width) as i32;
             let bottom = self.origin.y + height.saturating_sub(size.height) as i32;
@@ -105,7 +105,8 @@ impl Window {
         let size = match layout {
             Layout::Fixed(size) => {
                 native.set_maximized(false);
-                native.set_enabled_buttons(WindowButtons::CLOSE | WindowButtons::MINIMIZE);
+                let buttons = WindowButtons::CLOSE | WindowButtons::MINIMIZE;
+                native.set_enabled_buttons(buttons);
                 native.set_min_inner_size(Some(size));
                 native.set_max_inner_size(Some(size));
                 size.into()

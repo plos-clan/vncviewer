@@ -1,5 +1,5 @@
 use crate::frame::{ImageSize, Rect};
-use crate::rfb::VncError;
+use crate::rfb::{RfbResult, VncError};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 pub(super) const COPY_RECT: i32 = 1;
@@ -10,7 +10,7 @@ pub(super) const DESKTOP_SIZE: i32 = -223;
 pub(super) const LAST_RECT: i32 = -224;
 
 pub(super) const PLANAR: i32 = i32::from_be_bytes(*b"VPD1");
-pub(super) const PAGE: i32 = i32::from_be_bytes(*b"VPG1");
+pub(super) const PAGE: i32 = i32::from_be_bytes(*b"VPG2");
 pub(super) const RAW: i32 = 0;
 pub(super) const TIGHT: i32 = 7;
 pub(super) const ZRLE: i32 = 16;
@@ -50,10 +50,12 @@ pub(crate) struct Page {
     pub generation: u32,
     pub part: u32,
     pub last: bool,
+    pub revisable: bool,
 }
 
 pub(crate) enum Rectangle {
     Page(Page),
+    Overlay { rect: Rect, generation: u32 },
     Image(Image),
     Copy { source: Rect, target: Rect },
     DesktopSize(ImageSize),
@@ -65,7 +67,7 @@ impl Rectangle {
     pub(in crate::rfb) async fn read(
         input: &mut (impl AsyncRead + Unpin),
         screen: ImageSize,
-    ) -> Result<Self, VncError> {
+    ) -> RfbResult<Self> {
         let mut fields = [[0; 2]; 4];
         input.read_exact(fields.as_flattened_mut()).await?;
         let [x, y, width, height] = fields.map(u16::from_be_bytes);
@@ -99,17 +101,22 @@ impl Rectangle {
             PAGE if fields == [[0; 2]; 4] => {
                 let generation = input.read_u32().await?;
                 let part = input.read_u32().await?;
-                let last = match input.read_u8().await? {
-                    0 => false,
-                    1 => true,
-                    _ => return Err(VncError::InvalidImageData),
-                };
+                let flags = input.read_u8().await?;
+                if flags > 3 {
+                    return Err(VncError::InvalidImageData);
+                }
                 let page = Page {
                     generation,
                     part,
-                    last,
+                    last: flags & 1 != 0,
+                    revisable: flags & 2 != 0,
                 };
                 return Ok(Self::Page(page));
+            }
+            PAGE => {
+                let rect = region()?;
+                let generation = input.read_u32().await?;
+                return Ok(Self::Overlay { rect, generation });
             }
             LAST_RECT => return Ok(Self::LastRect),
             DESKTOP_SIZE => return ImageSize::new(width, height).map(Self::DesktopSize),

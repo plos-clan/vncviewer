@@ -1,33 +1,33 @@
 mod desktop;
-mod mesh;
+#[cfg(test)]
+mod tests;
 
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
-use egui::epaint::Primitive;
-use egui::{ClippedPrimitive, Pos2, Rect, TexturesDelta, Vec2};
+use emath::{Pos2, Rect, Vec2};
 use fast_image_resize::Resizer;
 use smallvec::SmallVec;
 use softbuffer::{Context, SoftBufferError, Surface};
+#[cfg(target_os = "linux")]
+use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
 
 use crate::frame::{Damage, Region};
 pub(crate) use desktop::Desktop;
-use mesh::Atlas;
 
-struct Canvas<'a> {
-    pixels: &'a mut [u32],
-    resizer: &'a mut Resizer,
-    size: [u32; 2],
+pub(crate) struct Canvas<'a> {
+    pub pixels: &'a mut [u32],
+    pub bounds: Rect,
 }
 
 impl Canvas<'_> {
-    fn rows(&mut self, rect: Rect) -> impl Iterator<Item = &mut [u32]> {
-        let stride = self.size[0] as usize;
-        let x = rect.left() as usize;
-        let y = rect.top() as usize;
+    pub fn rows(&mut self, rect: Rect) -> impl Iterator<Item = &mut [u32]> {
+        let offset = rect.min - self.bounds.min;
+        let stride = self.bounds.width() as usize;
+        let start = offset.y as usize * stride + offset.x as usize;
         let width = rect.width() as usize;
-        self.pixels[y * stride + x..]
+        self.pixels[start..]
             .chunks_mut(stride)
             .take(rect.height() as usize)
             .map(move |row| &mut row[..width])
@@ -64,12 +64,24 @@ impl Damage<Rect> {
         repair
     }
 
-    fn exposed(&self, screen: Rect) -> SmallVec<[softbuffer::Rect; 8]> {
-        let regions = if self.regions.is_empty() {
-            std::slice::from_ref(&screen)
-        } else {
-            self.regions.as_slice()
-        };
+    fn exposed(&self, screen: Rect, _window: &Window) -> SmallVec<[softbuffer::Rect; 8]> {
+        let mut regions = self.regions.as_slice();
+        if regions.is_empty() {
+            regions = std::slice::from_ref(&screen);
+        }
+        #[cfg(target_os = "linux")]
+        let bounds;
+        #[cfg(target_os = "linux")]
+        if regions.len() > 1
+            && let Ok(handle) = _window.window_handle()
+            && matches!(
+                handle.as_raw(),
+                RawWindowHandle::Xlib(_) | RawWindowHandle::Xcb(_)
+            )
+        {
+            bounds = regions.iter().copied().reduce(Rect::union).unwrap();
+            regions = std::slice::from_ref(&bounds);
+        }
         regions
             .iter()
             .map(|rect| softbuffer::Rect {
@@ -88,34 +100,99 @@ struct Layers {
     changed: Damage<Rect>,
 }
 
-pub(crate) struct Scene {
-    pub shapes: Vec<ClippedPrimitive>,
-    pub desktop: Option<Desktop>,
-    pub density: f32,
-    pub size: [u32; 2],
+pub(crate) struct Overlay {
+    bounds: Rect,
+    pixels: Vec<u32>,
+    pub changed: bool,
 }
 
-impl Scene {
+impl Default for Overlay {
+    fn default() -> Self {
+        Self {
+            bounds: Rect::NOTHING,
+            pixels: Vec::new(),
+            changed: false,
+        }
+    }
+}
+
+impl Overlay {
+    pub fn clear(&mut self, visible: Rect) -> Option<Canvas<'_>> {
+        self.changed = true;
+        self.pixels.clear();
+        if !visible.is_positive() {
+            self.bounds = Rect::NOTHING;
+            return None;
+        }
+        self.bounds = Rect::from_min_max(visible.min.floor(), visible.max.ceil());
+        let size = self.bounds.size();
+        self.pixels.resize(size.x as usize * size.y as usize, 0);
+        Some(Canvas {
+            bounds: self.bounds,
+            pixels: &mut self.pixels,
+        })
+    }
+
+    fn paint(&self, canvas: &mut Canvas<'_>, repair: Rect) {
+        let clip = self.bounds.intersect(repair);
+        if !clip.is_positive() {
+            return;
+        }
+        let offset = clip.min - self.bounds.min;
+        let stride = self.bounds.width() as usize;
+        let start = offset.y as usize * stride + offset.x as usize;
+        let rows = self.pixels[start..].chunks(stride);
+        for (out, src) in canvas.rows(clip).zip(rows) {
+            for (pixel, &color) in out.iter_mut().zip(src) {
+                *pixel = blend(*pixel, color) & 0x00ff_ffff;
+            }
+        }
+    }
+}
+
+pub(crate) fn blend(dst: u32, src: u32) -> u32 {
+    let alpha = src >> 24;
+    if alpha == 255 || dst == 0 {
+        return src;
+    }
+    if src == 0 {
+        return dst;
+    }
+    let inverse = 255 - alpha;
+    let attenuate = |pair: u32| {
+        let value = (pair & 0x00ff_00ff) * inverse + 0x0080_0080;
+        let carry = (value >> 8) & 0x00ff_00ff;
+        ((value + carry) >> 8) & 0x00ff_00ff
+    };
+    let rb = attenuate(dst);
+    let ag = attenuate(dst >> 8);
+    let background = (rb | (ag << 8)).to_be_bytes();
+    let foreground = src.to_be_bytes();
+    let channel = |i: usize| foreground[i].saturating_add(background[i]);
+    u32::from_be_bytes(std::array::from_fn(channel))
+}
+
+struct Scene<'a> {
+    desktop: Option<Desktop>,
+    overlay: Option<&'a Overlay>,
+}
+
+impl Scene<'_> {
     fn measure(&self, last: Option<&Layers>, screen: Rect) -> Layers {
         let desktop = self
             .desktop
             .as_ref()
-            .map_or(Rect::NOTHING, |image| *image.transform.to());
-        let mut overlay = Rect::NOTHING;
-        for shape in &self.shapes {
-            let Primitive::Mesh(mesh) = &shape.primitive else {
-                continue;
-            };
-            let bounds = mesh.calc_bounds().intersect(shape.clip_rect);
-            if bounds.is_positive() {
-                overlay = overlay.union(bounds * self.density);
-            }
-        }
-        let overlay = overlay.intersect(screen);
+            .map_or(Rect::NOTHING, |d| *d.transform.to());
+        let overlay = self
+            .overlay
+            .map_or(Rect::NOTHING, |layer| layer.bounds.intersect(screen));
         let mut changed = Damage::default();
         if let Some(last) = last.filter(|last| last.desktop == desktop) {
-            changed.include(last.overlay);
-            changed.include(overlay);
+            let refreshed = self.overlay.is_some_and(|layer| layer.changed);
+            if last.overlay != overlay || refreshed {
+                changed.include(last.overlay);
+                changed.include(overlay);
+            }
             if let Some(image) = &self.desktop {
                 image.damage(&mut changed, screen);
             }
@@ -129,7 +206,7 @@ impl Scene {
         }
     }
 
-    fn compose(self, mut canvas: Canvas<'_>, repair: Damage<Rect>, atlas: &Atlas) {
+    fn compose(self, mut canvas: Canvas<'_>, repair: Damage<Rect>, scale: &mut Resizer) {
         for rect in repair.regions {
             let covered = self
                 .desktop
@@ -139,34 +216,28 @@ impl Scene {
                 canvas.rows(rect).for_each(|row| row.fill(0));
             }
             if let Some(desktop) = &self.desktop {
-                desktop.paint(&mut canvas, rect);
+                desktop.paint(&mut canvas, rect, scale);
             }
-            atlas.paint(&mut canvas, &self.shapes, rect, self.density);
+            if let Some(layer) = self.overlay {
+                layer.paint(&mut canvas, rect);
+            }
         }
     }
 }
 
 pub(crate) struct Painter {
     surface: Surface<Arc<Window>, Arc<Window>>,
-    atlas: Atlas,
     resizer: Resizer,
     last: Option<Layers>,
     size: [u32; 2],
 }
 
 impl Painter {
-    pub(crate) fn new(
-        window: Arc<Window>,
-        mut fonts: TexturesDelta,
-    ) -> Result<Self, SoftBufferError> {
+    pub(crate) fn new(window: Arc<Window>) -> Result<Self, SoftBufferError> {
         let context = Context::new(window.clone())?;
         let surface = Surface::new(&context, window)?;
-        let mut atlas = Atlas::default();
-        atlas.update(&mut fonts);
-        atlas.free(&mut fonts);
         Ok(Self {
             surface,
-            atlas,
             resizer: Resizer::new(),
             last: None,
             size: [0; 2],
@@ -175,23 +246,21 @@ impl Painter {
 
     pub(crate) fn paint(
         &mut self,
-        scene: Scene,
-        mut delta: TexturesDelta,
-    ) -> Result<(), SoftBufferError> {
-        if scene.desktop.is_none() {
+        size: [u32; 2],
+        desktop: Option<Desktop>,
+        overlay: Option<&Overlay>,
+    ) {
+        if desktop.is_none() {
             self.resizer.reset_internal_buffers();
         }
-        self.atlas.update(&mut delta);
-        let result = self.present(scene);
-        if result.is_err() {
+        let scene = Scene { desktop, overlay };
+        if let Err(error) = self.present(size, scene) {
             self.last = None;
+            tracing::error!(%error, "Cannot present software frame");
         }
-        self.atlas.free(&mut delta);
-        result
     }
 
-    fn present(&mut self, scene: Scene) -> Result<(), SoftBufferError> {
-        let size = scene.size;
+    fn present(&mut self, size: [u32; 2], scene: Scene) -> Result<(), SoftBufferError> {
         let [Some(w), Some(h)] = size.map(NonZeroU32::new) else {
             self.last = None;
             return Ok(());
@@ -210,11 +279,10 @@ impl Painter {
         let repair = layers.changed.repair(previous, buffer.age(), screen);
         let canvas = Canvas {
             pixels: &mut buffer,
-            resizer: &mut self.resizer,
-            size,
+            bounds: screen,
         };
-        scene.compose(canvas, repair, &self.atlas);
-        let damage = layers.changed.exposed(screen);
+        scene.compose(canvas, repair, &mut self.resizer);
+        let damage = layers.changed.exposed(screen, &window);
         window.pre_present_notify();
         buffer.present_with_damage(&damage)?;
         self.last = Some(layers);

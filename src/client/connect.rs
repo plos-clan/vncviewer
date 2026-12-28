@@ -1,7 +1,9 @@
 use std::num::NonZeroU16;
 
+use super::edit::{Editor, Field};
 use crate::rfb::{ConnectionRequest, Credentials, PictureMode, Target};
-use egui::{ComboBox, Popup, TextEdit, Ui};
+use KeyringError::{NoDefaultStore, NoEntry};
+use egui::{ComboBox, Popup, Ui};
 use keyring_core::{Entry, Error as KeyringError};
 use serde::{Deserialize, Serialize};
 use winit::dpi::LogicalSize;
@@ -101,53 +103,52 @@ impl ConnectionProfile {
         }
     }
 
-    fn ui(&mut self, ui: &mut Ui) -> bool {
-        let field_width = ui.available_width();
-        let height = ui.spacing().interact_size.y;
-        let field = |ui: &mut Ui, label, edit| {
-            ui.label(label);
-            let response = ui.add_sized([field_width, height], edit);
-            ui.add_space(4.0);
-            response.gained_focus()
-        };
+    fn endpoint_fields(&mut self, ui: &mut Ui, editor: &mut Editor) -> bool {
+        let port_width = 82.0;
+        let spacing = ui.spacing().item_spacing.x;
+        let address_width = ui.available_width() - port_width - spacing;
+        let address = ui
+            .vertical(|ui| {
+                ui.set_width(address_width);
+                editor.field(ui, Field::Address, &mut self.address)
+            })
+            .inner;
+        let port = ui
+            .vertical(|ui| {
+                ui.set_width(port_width);
+                editor.field(ui, Field::Port, &mut self.port)
+            })
+            .inner;
+        if port.changed() {
+            self.port.retain(|c| c.is_ascii_digit());
+        }
+        let editing = address.has_focus() || port.has_focus();
+        !editing && (address.lost_focus() || port.lost_focus())
+    }
 
+    fn ui(&mut self, ui: &mut Ui, editor: &mut Editor) -> bool {
         let hint = if self.name.is_empty() {
             self.default_name()
         } else {
             String::new()
         };
-        let name = TextEdit::singleline(&mut self.name).hint_text(hint);
-        field(ui, "Name", name);
-
-        let port_width = 82.0;
-        let spacing = ui.spacing().item_spacing.x;
-        let address_width = field_width - port_width - spacing;
-
-        let address = TextEdit::singleline(&mut self.address);
-        let port = TextEdit::singleline(&mut self.port).hint_text("Port");
-        let column = |ui: &mut Ui, label: &str, width, edit: TextEdit<'_>| {
-            ui.vertical(|ui| {
-                ui.set_width(width);
-                ui.label(label);
-                ui.add_sized([width, height], edit);
-            });
-        };
-        ui.horizontal(|ui| {
-            column(ui, "Address", address_width, address);
-            column(ui, "Port", port_width, port);
-        });
-        self.port.retain(|c| c.is_ascii_digit());
+        editor.field(ui, Field::Name(&hint), &mut self.name);
         ui.add_space(4.0);
-
-        ui.add(&mut self.picture);
+        let endpoint = ui.horizontal(|ui| self.endpoint_fields(ui, editor)).inner;
         ui.add_space(4.0);
-        let username = field(ui, "Username", TextEdit::singleline(&mut self.username));
-        let password = TextEdit::singleline(&mut self.password).password(true);
-        field(ui, "Password", password) || username
+        let picture = ui.add(&mut self.picture);
+        ui.add_space(4.0);
+        let user = editor.field(ui, Field::Username, &mut self.username);
+        ui.add_space(4.0);
+        let password = editor.field(ui, Field::Password, &mut self.password);
+        ui.add_space(4.0);
+        let credentials = user.gained_focus() || password.gained_focus();
+        credentials || picture.gained_focus() || endpoint
     }
 }
 
 pub(crate) struct ConnectForm {
+    editor: Editor,
     profiles: Vec<ConnectionProfile>,
     selected: Option<usize>,
     current: ConnectionProfile,
@@ -169,6 +170,7 @@ impl Default for ConnectForm {
                 ..Default::default()
             });
         Self {
+            editor: Editor::default(),
             selected: (!profiles.is_empty()).then_some(0),
             profiles,
             current,
@@ -182,7 +184,7 @@ impl ConnectForm {
         let entry = Entry::new(CREDENTIAL_SERVICE, "address_book");
         let secret = match entry.and_then(|entry| entry.get_password()) {
             Ok(secret) => secret,
-            Err(KeyringError::NoEntry | KeyringError::NoDefaultStore) => return Ok(Vec::new()),
+            Err(NoEntry | NoDefaultStore) => return Ok(Vec::new()),
             Err(error) => return Err(error),
         };
         serde_json::from_str(&secret)
@@ -197,7 +199,7 @@ impl ConnectForm {
             entry.set_password(&secret)
         });
         match result {
-            Ok(()) | Err(KeyringError::NoDefaultStore) => {}
+            Ok(()) | Err(NoDefaultStore) => {}
             Err(error) => tracing::warn!(%error, "Failed to save address book"),
         }
     }
@@ -217,7 +219,7 @@ impl ConnectForm {
         self.save_profiles();
     }
 
-    pub(super) fn show(&mut self, ui: &mut Ui) -> (LogicalSize<u32>, Option<ConnectionRequest>) {
+    pub fn show(&mut self, ui: &mut Ui) -> (LogicalSize<u32>, Option<ConnectionRequest>) {
         let frame = egui::Frame::central_panel(ui.style());
         let form = frame.show(ui, |ui| self.ui(ui));
         let size = form.response.rect.size().ceil();
@@ -225,15 +227,19 @@ impl ConnectForm {
     }
 
     fn ui(&mut self, ui: &mut Ui) -> Option<ConnectionRequest> {
+        let composing = self.editor.begin(ui);
         let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
         let submit = enter && !Popup::is_any_open(ui.ctx());
         ui.vertical(|ui| {
             ui.set_width(CONNECT_FORM_WIDTH);
             let chosen = self.address_book(ui);
-            let credentials = self.current.ui(ui);
-            self.update_target(credentials || chosen);
+            let preparing = self.current.ui(ui, &mut self.editor);
+            if !composing {
+                self.update_target(preparing || chosen);
+            }
             let idle = ui.memory(|memory| memory.focused().is_none());
-            self.submit_button(ui, submit && idle && !Popup::is_any_open(ui.ctx()))
+            let submit = submit && idle && !Popup::is_any_open(ui.ctx());
+            self.submit_button(ui, submit, composing)
         })
         .inner
     }
@@ -310,8 +316,13 @@ impl ConnectForm {
         chosen && !delete.inner
     }
 
-    fn submit_button(&mut self, ui: &mut Ui, submit: bool) -> Option<ConnectionRequest> {
-        let can_connect = self.target.is_some();
+    fn submit_button(
+        &mut self,
+        ui: &mut Ui,
+        submit: bool,
+        composing: bool,
+    ) -> Option<ConnectionRequest> {
+        let can_connect = !composing && self.target.is_some();
         let height = ui.spacing().interact_size.y + 4.0;
         let original_name = self
             .selected
@@ -325,6 +336,9 @@ impl ConnectForm {
         let button = egui::Button::new(label).min_size(size);
         let response = ui.add_enabled(can_connect, button);
         let preparing = response.gained_focus() || response.is_pointer_button_down_on();
+        if !can_connect {
+            return None;
+        }
         if !rename_pending
             && preparing
             && let Some(target) = &mut self.target

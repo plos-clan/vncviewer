@@ -1,12 +1,12 @@
 use std::time::Instant;
 
-use egui::{Context, Id, Popup, Pos2, Ui};
+use egui::{Id, Popup, Pos2, Ui};
 use winit::event::WindowEvent;
 use winit::keyboard::NamedKey;
 use xkeysym::Keysym;
 
 use crate::render::Desktop;
-use crate::rfb::{Connection, KeyStroke, PointerInput};
+use crate::rfb::{Connection, KeyStroke};
 use crate::window::{Layout, Window};
 
 use super::clipboard::ClipboardSync;
@@ -33,6 +33,12 @@ pub(super) enum Action {
     Fullscreen(bool),
 }
 
+pub(super) enum Route {
+    Desktop,
+    Local,
+    Menu,
+}
+
 enum View {
     Connecting(Instant),
     Desktop(VncViewer),
@@ -40,65 +46,81 @@ enum View {
 }
 
 pub(super) struct VncSession {
-    pub(super) connection: Connection,
-    clipboard: ClipboardSync,
+    connection: Connection,
+    pub(super) clipboard: ClipboardSync,
     keys: Keys,
     view: View,
-    menu_position: Pos2,
+    pub menu_position: Option<Pos2>,
     fullscreen: bool,
 }
 
 impl VncSession {
-    pub(super) fn new(connection: Connection, ctx: &Context) -> Self {
+    pub(super) fn new(connection: Connection, window: &Window) -> Self {
         Self {
             connection,
-            clipboard: ClipboardSync::new(ctx.clone()),
+            clipboard: ClipboardSync::new(window),
             keys: Keys::default(),
             view: View::Connecting(Instant::now()),
-            menu_position: Pos2::ZERO,
+            menu_position: None,
             fullscreen: false,
         }
     }
 
     pub(super) fn present(&mut self, window: &mut Window) -> Option<Desktop> {
         let updates = self.connection.take();
+        if updates.reconnected {
+            self.clipboard.reconnect();
+        }
         if let Some(text) = updates.text {
-            self.clipboard.receive(text);
+            self.clipboard.receive(text, &mut self.connection.input);
         }
         if let Some(error) = updates.error {
+            self.menu_position = None;
+            self.clipboard.focus(false, &mut self.connection.input);
             self.view = View::Failed(error);
+            window.repaint_ui = true;
             return None;
-        }
-        if let Some(text) = self.clipboard.local_change() {
-            self.connection.input.copy_text(text);
         }
         let frame = updates.frame?;
         let size = frame.size.dimensions().map(|n| n as u32);
         window.set_layout(Layout::Desktop(size.into()));
         let desktop = Desktop::fit(frame, window.size.into());
-        let transform = desktop.pointer_transform(window.native.scale_factor() as f32);
+        let transform = desktop.transform.inverse();
         match &mut self.view {
             View::Desktop(viewer) => viewer.transform = transform,
             View::Connecting(start) => {
-                tracing::info!(elapsed = ?start.elapsed(), "First framebuffer ready to present");
+                tracing::info!(elapsed = ?start.elapsed(), "First frame ready");
                 self.view = View::Desktop(VncViewer::new(transform));
+                let focused = window.native.has_focus();
+                self.clipboard.focus(focused, &mut self.connection.input);
             }
             View::Failed(_) => return None,
         }
         Some(desktop)
     }
 
-    pub(super) fn show(&mut self, ui: &mut Ui) -> Action {
-        let panel = egui::CentralPanel::default().frame(egui::Frame::NONE);
-        let content = |ui: &mut Ui| {
-            match &mut self.view {
-                View::Failed(error) => return Self::failure(ui, error),
-                View::Desktop(viewer) => viewer.position = ui.ctx().pointer_hover_pos(),
-                View::Connecting(_) => {}
-            }
-            self.menu(ui)
-        };
-        panel.show(ui, content).inner
+    pub fn flush(&mut self) -> Option<Instant> {
+        let deadline = self.clipboard.flush(&mut self.connection.input);
+        self.connection.input.flush_samples();
+        deadline
+    }
+
+    pub fn set_visible(&mut self, visible: bool) {
+        if !visible {
+            self.release();
+        }
+        self.connection.set_visible(visible);
+    }
+
+    pub fn show(&mut self, ui: &mut Ui) -> Action {
+        if let View::Failed(error) = &self.view {
+            return Self::failure(ui, error);
+        }
+        self.menu(ui)
+    }
+
+    pub fn local(&self) -> bool {
+        self.menu_position.is_some() || matches!(self.view, View::Failed(_))
     }
 
     fn failure(ui: &mut Ui, error: &str) -> Action {
@@ -119,13 +141,19 @@ impl VncSession {
         }
     }
 
-    pub(super) fn input(&mut self, ctx: &Context, event: &WindowEvent) -> bool {
+    pub fn input(&mut self, window: &Window, event: &WindowEvent) -> Route {
+        let View::Desktop(viewer) = &mut self.view else {
+            return Route::Local;
+        };
         if let WindowEvent::Focused(focused) = *event {
+            let input = &mut self.connection.input;
+            self.clipboard.focus(focused, input);
             if !focused {
-                self.release();
+                self.keys.release_all(input);
             }
-            self.clipboard.focus(focused);
-            return false;
+        }
+        if self.menu_position.is_some() {
+            return Route::Local;
         }
         let WindowEvent::KeyboardInput {
             event: key,
@@ -133,62 +161,51 @@ impl VncSession {
             ..
         } = event
         else {
-            return false;
+            viewer.pointer(window.pointer, event, &mut self.connection.input);
+            return Route::Desktop;
         };
         if *is_synthetic && key.state.is_pressed() {
-            return true;
+            return Route::Desktop;
         }
         if key.logical_key == NamedKey::F8 {
-            if key.state.is_pressed() && !key.repeat {
-                self.open_menu(ctx);
+            if !key.state.is_pressed() || key.repeat {
+                return Route::Desktop;
             }
-            return true;
+            self.release();
+            return Route::Menu;
         }
-        if !matches!(self.view, View::Desktop(_)) || Popup::is_any_open(ctx) {
-            return false;
+        let input = &mut self.connection.input;
+        if self.keys.pastes(key) {
+            self.clipboard.paste(input);
         }
-        self.keys.handle(key, &mut self.connection.input);
-        true
-    }
-
-    pub(super) fn pointer(&mut self, ctx: &Context, event: &egui::Event) -> bool {
-        let View::Desktop(viewer) = &mut self.view else {
-            return false;
-        };
-        if Popup::is_any_open(ctx) {
-            return false;
-        }
-        viewer.pointer(&mut self.connection.input, event)
+        self.keys.handle(key, input);
+        Route::Desktop
     }
 
     fn release(&mut self) {
-        self.keys.release_all(&mut self.connection.input);
-        self.connection.input.release_buttons();
-    }
-
-    fn open_menu(&mut self, ctx: &Context) {
-        self.release();
-        let pointer = match &self.view {
-            View::Desktop(viewer) => viewer.position,
-            View::Connecting(_) => None,
-            View::Failed(_) => return,
-        };
-        self.menu_position = pointer
-            .or_else(|| ctx.pointer_latest_pos())
-            .unwrap_or_else(|| ctx.content_rect().center());
-        Popup::open_id(ctx, Id::unique("vnc_f8_menu"));
-        ctx.request_repaint();
+        let input = &mut self.connection.input;
+        self.keys.release_all(input);
+        if let View::Desktop(viewer) = &mut self.view {
+            viewer.release(input);
+        }
     }
 
     fn menu(&mut self, ui: &mut Ui) -> Action {
+        let Some(position) = self.menu_position else {
+            return Action::None;
+        };
+        let mut open = true;
         let id = Id::unique("vnc_f8_menu");
-        let anchor = egui::PopupAnchor::Position(self.menu_position);
+        let anchor = egui::PopupAnchor::Position(position);
         let popup = Popup::new(id, ui.ctx().clone(), anchor, ui.layer_id())
             .kind(egui::PopupKind::Menu)
             .layout(egui::Layout::top_down_justified(egui::Align::Min))
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-            .open_memory(None);
+            .open_bool(&mut open);
         let response = popup.show(|ui| self.menu_items(ui));
+        if !open {
+            self.menu_position = None;
+        }
         response.map_or(Action::None, |menu| menu.inner)
     }
 

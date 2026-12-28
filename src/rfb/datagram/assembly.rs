@@ -5,7 +5,7 @@ use bytes::{Buf, BufMut};
 use reed_solomon_simd::ReedSolomonDecoder;
 use smallvec::SmallVec;
 
-use super::{BODY, Order, RETRY, Update};
+use super::{BODY, Order, Position, RETRY, Update};
 use crate::rfb::memory::BUFFER_BYTES;
 
 const FRAGMENT: usize = BODY - 26;
@@ -247,9 +247,10 @@ impl Assembly {
         Some(at)
     }
 
-    pub fn advance(&mut self, epoch: u64) {
-        self.epoch = epoch;
-        self.blocks.retain(|b| b.layout.epoch >= epoch);
+    pub fn advance(&mut self, position: Position) {
+        self.epoch = position.epoch;
+        self.delivered = self.delivered.max(position.decoded);
+        self.blocks.retain(|b| b.layout.epoch >= self.epoch);
         self.memory = self.blocks.iter().map(|b| b.layout.allocation()).sum();
         self.latest = self.blocks.back().map_or(0, |b| b.id);
         self.broken = false;
@@ -282,6 +283,7 @@ impl Assembly {
         let mut update = Update {
             sequence: block.id,
             received: block.updated,
+            span: block.updated - block.first.1,
             epoch: layout.epoch,
             order: layout.order,
             data: std::mem::take(&mut block.shards),
@@ -313,11 +315,10 @@ impl Assembly {
         }
     }
 
-    pub fn recycle(&mut self, update: Update) -> Option<u64> {
+    pub fn recycle(&mut self, update: Update) {
         if update.data.capacity() > self.spare.capacity() {
             self.spare = update.data;
         }
-        (update.order != Order::Preview).then_some(update.sequence)
     }
 
     pub fn report(&self, mut buf: &mut [u8]) -> usize {
