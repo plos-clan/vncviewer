@@ -10,6 +10,12 @@ pub(crate) use geometry::{ImageSize, Rect};
 #[repr(C, align(4))]
 pub(crate) struct Pixel(pub(crate) [u8; 4]);
 
+impl From<[u8; 3]> for Pixel {
+    fn from([r, g, b]: [u8; 3]) -> Self {
+        Self([r, g, b, 255])
+    }
+}
+
 pub(crate) struct Frame {
     pub(crate) size: ImageSize,
     pub(crate) pixels: Arc<Vec<Pixel>>,

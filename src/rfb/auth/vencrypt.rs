@@ -15,6 +15,8 @@ use tracing::{debug, info};
 use super::Credentials;
 use crate::rfb::{RfbResult, VncError};
 
+pub(super) type VncStream<S> = Either<S, Box<ClientTlsStream<S>>>;
+
 #[derive(Debug)]
 struct PeerSignature(WebPkiSupportedAlgorithms);
 
@@ -55,7 +57,7 @@ impl ServerCertVerifier for PeerSignature {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
-enum VeNCryptSubtype {
+pub(super) enum VeNCrypt {
     Plain = 256,
     TlsNone = 257,
     TlsPlain = 259,
@@ -63,55 +65,22 @@ enum VeNCryptSubtype {
     X509Plain = 262,
 }
 
-impl VeNCryptSubtype {
-    async fn negotiate<S>(stream: &mut S) -> RfbResult<Self>
-    where
-        S: AsyncRead + AsyncWrite + Unpin,
-    {
-        const PREFERRED: [VeNCryptSubtype; 5] = [
-            VeNCryptSubtype::X509Plain,
-            VeNCryptSubtype::TlsPlain,
-            VeNCryptSubtype::Plain,
-            VeNCryptSubtype::X509None,
-            VeNCryptSubtype::TlsNone,
-        ];
-        let count = usize::from(stream.read_u8().await?);
-        let mut buffer = [[0; 4]; u8::MAX as usize];
-        let offered = &mut buffer[..count];
-        stream.read_exact(offered.as_flattened_mut()).await?;
-        let subtype = PREFERRED
-            .into_iter()
-            .find(|&kind| offered.contains(&(kind as u32).to_be_bytes()))
-            .ok_or_else(|| VncError::General("No compatible VeNCrypt subtype".into()))?;
-        info!(?subtype, "Selected VeNCrypt subtype");
-        stream.write_u32(subtype as u32).await?;
-        if stream.read_u8().await? != 1 {
-            return Err(VncError::General(
-                "Server rejected VeNCrypt subtype selection".into(),
-            ));
-        }
-        Ok(subtype)
-    }
-}
-
-pub(super) type VncStream<S> = Either<S, Box<ClientTlsStream<S>>>;
-
-impl Credentials {
-    pub(super) async fn vencrypt<S: AsyncRead + AsyncWrite + Unpin>(
-        &self,
+impl VeNCrypt {
+    pub(super) async fn connect<S: AsyncRead + AsyncWrite + Unpin>(
+        credentials: &Credentials,
         mut stream: S,
         server_name: &str,
     ) -> RfbResult<VncStream<S>> {
-        use VeNCryptSubtype::{Plain, TlsPlain, X509Plain};
+        use VeNCrypt::{Plain, TlsPlain, X509Plain};
 
         Self::negotiate_version(&mut stream).await?;
-        let subtype = VeNCryptSubtype::negotiate(&mut stream).await?;
+        let subtype = Self::negotiate(&mut stream).await?;
         let mut stream = match subtype {
             Plain => Either::Left(stream),
             _ => Self::tls(stream, server_name).await?,
         };
         if matches!(subtype, Plain | TlsPlain | X509Plain) {
-            self.write_plain(&mut stream).await?;
+            credentials.write_plain(&mut stream).await?;
         }
         Ok(stream)
     }
@@ -135,6 +104,35 @@ impl Credentials {
             ));
         }
         Ok(())
+    }
+
+    async fn negotiate<S>(stream: &mut S) -> RfbResult<Self>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        const PREFERRED: [VeNCrypt; 5] = [
+            VeNCrypt::X509Plain,
+            VeNCrypt::TlsPlain,
+            VeNCrypt::Plain,
+            VeNCrypt::X509None,
+            VeNCrypt::TlsNone,
+        ];
+        let count = usize::from(stream.read_u8().await?);
+        let mut buffer = [[0; 4]; u8::MAX as usize];
+        let offered = &mut buffer[..count];
+        stream.read_exact(offered.as_flattened_mut()).await?;
+        let subtype = PREFERRED
+            .into_iter()
+            .find(|&kind| offered.contains(&(kind as u32).to_be_bytes()))
+            .ok_or_else(|| VncError::General("No compatible VeNCrypt subtype".into()))?;
+        info!(?subtype, "Selected VeNCrypt subtype");
+        stream.write_u32(subtype as u32).await?;
+        if stream.read_u8().await? != 1 {
+            return Err(VncError::General(
+                "Server rejected VeNCrypt subtype selection".into(),
+            ));
+        }
+        Ok(subtype)
     }
 
     async fn tls<S: AsyncRead + AsyncWrite + Unpin>(

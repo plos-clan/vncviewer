@@ -200,7 +200,9 @@ impl Codecs {
                 let stream = &mut self.streams[compression as usize].zrle;
                 let length = reader.read_u32().await? as usize;
                 let data = reader.payload(length, &mut scratch.payload).await?;
-                stream.decode_zrle(data, frame.raster(rect)?, &mut scratch.filtered)
+                let target = frame.raster(rect)?;
+                let block = stream.reader(data)?;
+                zrle::TileReader::decode(block, target, &mut scratch.filtered)
             }
         }
     }

@@ -11,15 +11,9 @@ use super::input::InputReceiver;
 use super::memory::{BUFFER_BYTES, Buffer, PayloadRead, ReadAhead};
 use super::protocol::{PacketSink, PictureMode, ServerMsg};
 use super::{Credentials, Display, Input, RfbResult, VncError};
-use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt, BufWriter};
+use tokio::io::{AsyncReadExt, BufWriter};
 use tokio::sync::{Mutex, oneshot};
 use tokio_util::task::AbortOnDropHandle;
-
-pub(crate) struct Target {
-    address: Arc<str>,
-    port: NonZeroU16,
-    prepared: Option<Prepared>,
-}
 
 struct Prepared {
     claim: oneshot::Sender<()>,
@@ -44,6 +38,12 @@ impl Prepared {
         claimed.await.ok()?;
         Some(ready)
     }
+}
+
+pub(crate) struct Target {
+    address: Arc<str>,
+    port: NonZeroU16,
+    prepared: Option<Prepared>,
 }
 
 impl Target {
@@ -97,63 +97,6 @@ pub(crate) struct ConnectionRequest {
     pub(crate) target: Target,
     pub(crate) credentials: Credentials,
     pub(crate) picture: PictureMode,
-}
-
-pub(crate) struct Connection {
-    pub(crate) input: Input,
-    display: Arc<Display>,
-    request: Arc<ConnectionRequest>,
-    _worker: AbortOnDropHandle<()>,
-}
-
-impl Connection {
-    fn spawn(
-        request: Arc<ConnectionRequest>,
-        display: Display,
-        prepared: Option<Prepared>,
-    ) -> Self {
-        let display = Arc::new(display);
-        let output = display.clone();
-        let (overflow, failed) = oneshot::channel();
-        let (input, outbound) = Input::channel(overflow);
-        let endpoint = request.clone();
-        let worker = tokio::spawn(async move {
-            let result = tokio::select! {
-                Ok(()) = failed => Err(VncError::InputOverflow),
-                result = endpoint.run(outbound, &output, prepared) => result,
-            };
-            if let Err(error) = result {
-                tracing::error!("VNC connection failed: {error}");
-                output.fail(error.to_string());
-            }
-        });
-
-        Self {
-            input,
-            display,
-            request,
-            _worker: AbortOnDropHandle::new(worker),
-        }
-    }
-
-    pub(crate) fn set_visible(&mut self, visible: bool) {
-        if self.display.set_visible(visible).is_err() {
-            self.reopen();
-        }
-    }
-
-    fn reopen(&mut self) {
-        tracing::info!("Opening a fresh VNC session after background suspension");
-        *self = Self::spawn(self.request.clone(), self.display.restart(), None);
-    }
-
-    pub(crate) fn take(&mut self) -> Updates {
-        if let Ok(updates) = self.display.take() {
-            return updates;
-        }
-        self.reopen();
-        self.display.take().unwrap_or_default()
-    }
 }
 
 impl ConnectionRequest {
@@ -221,11 +164,60 @@ impl ConnectionRequest {
     }
 }
 
-impl<W: AsyncWrite + Unpin> PacketSink for Mutex<W> {
-    async fn send(&self, packet: &[u8]) -> std::io::Result<()> {
-        let mut writer = self.lock().await;
-        writer.write_all(packet).await?;
-        writer.flush().await
+pub(crate) struct Connection {
+    pub(crate) input: Input,
+    display: Arc<Display>,
+    request: Arc<ConnectionRequest>,
+    _worker: AbortOnDropHandle<()>,
+}
+
+impl Connection {
+    fn spawn(
+        request: Arc<ConnectionRequest>,
+        display: Display,
+        prepared: Option<Prepared>,
+    ) -> Self {
+        let display = Arc::new(display);
+        let output = display.clone();
+        let (overflow, failed) = oneshot::channel();
+        let (input, outbound) = Input::channel(overflow);
+        let endpoint = request.clone();
+        let worker = tokio::spawn(async move {
+            let result = tokio::select! {
+                Ok(()) = failed => Err(VncError::InputOverflow),
+                result = endpoint.run(outbound, &output, prepared) => result,
+            };
+            if let Err(error) = result {
+                tracing::error!("VNC connection failed: {error}");
+                output.fail(error.to_string());
+            }
+        });
+
+        Self {
+            input,
+            display,
+            request,
+            _worker: AbortOnDropHandle::new(worker),
+        }
+    }
+
+    pub(crate) fn set_visible(&mut self, visible: bool) {
+        if self.display.set_visible(visible).is_err() {
+            self.reopen();
+        }
+    }
+
+    fn reopen(&mut self) {
+        tracing::info!("Opening a fresh VNC session after background suspension");
+        *self = Self::spawn(self.request.clone(), self.display.restart(), None);
+    }
+
+    pub(crate) fn take(&mut self) -> Updates {
+        if let Ok(updates) = self.display.take() {
+            return updates;
+        }
+        self.reopen();
+        self.display.take().unwrap_or_default()
     }
 }
 

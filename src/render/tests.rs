@@ -1,30 +1,30 @@
 use super::*;
 use crate::frame::{Frame, ImageSize, Pixel, Rect as Patch};
-use std::num::NonZeroU16;
-
-fn dimensions(w: u16, h: u16) -> ImageSize {
-    ImageSize([w, h].map(|axis| NonZeroU16::new(axis).unwrap()))
-}
 
 fn paint(frame: Frame, window: [u32; 2], pixels: &mut [u32]) {
     let extent = Vec2::from(window.map(|n| n as f32));
     let bounds = Rect::from_min_size(Pos2::ZERO, extent);
     let desktop = Desktop::fit(frame, window);
-    let mut changed = Damage::default();
-    desktop.damage(&mut changed, bounds);
-    let mut canvas = Canvas { pixels, bounds };
-    let mut scaler = Resizer::new();
-    for clip in changed.regions {
-        desktop.paint(&mut canvas, clip, &mut scaler);
-    }
+    let previous = Layers {
+        desktop: *desktop.transform.to(),
+        overlay: Rect::NOTHING,
+        changed: Damage::default(),
+    };
+    let scene = Scene {
+        desktop: Some(desktop),
+        overlay: None,
+    };
+    let layers = scene.measure(Some(&previous), bounds);
+    let canvas = Canvas { pixels, bounds };
+    scene.compose(canvas, layers.changed, &mut Resizer::new());
 }
 
 #[test]
 fn damage_matches_full_repaint_at_fractional_scales() {
-    let size = dimensions(96, 54);
+    let size = ImageSize::new(96, 54).unwrap();
     let patch = Patch {
         origin: [29, 17],
-        size: dimensions(67, 37),
+        size: ImageSize::new(67, 37).unwrap(),
     };
     let pattern = (0..size.area()).map(|n| {
         let x = (n % 96) as u8;
@@ -67,7 +67,7 @@ fn damage_matches_full_repaint_at_fractional_scales() {
 
 #[test]
 fn scaled_stripes_keep_their_average_luminance() {
-    let size = dimensions(96, 54);
+    let size = ImageSize::new(96, 54).unwrap();
     let stripes = [Pixel([0; 4]), Pixel([255; 4])];
     let mut frame = Frame {
         size,
@@ -105,7 +105,7 @@ fn closing_an_overlay_repairs_both_buffers() {
     let next = scene.measure(Some(&closed), screen);
     assert_eq!(&closed.changed.regions[..], &[menu]);
     assert!(next.changed.regions.is_empty());
-    let repair = next.changed.repair(Some(&closed), 2, screen);
+    let repair = next.repair(Some(&closed), 2, screen);
     assert_eq!(&repair.regions[..], &[menu]);
 }
 

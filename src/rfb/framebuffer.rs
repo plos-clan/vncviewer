@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use bytemuck::allocation::try_zeroed_vec;
 use smallvec::SmallVec;
 
 use super::memory::BUFFER_BYTES;
@@ -10,17 +11,6 @@ use crate::frame::{Damage, Frame, ImageSize, Pixel, Rect};
 pub(super) struct Raster<'a> {
     pub size: ImageSize,
     pub pixels: &'a mut [Pixel],
-}
-
-enum Paint {
-    Bitmap(usize),
-    Solid(Pixel),
-    Copy(Rect),
-}
-
-struct Change {
-    rect: Rect,
-    paint: Paint,
 }
 
 impl Raster<'_> {
@@ -144,9 +134,14 @@ struct Storage {
 }
 
 impl Storage {
+    fn allocate(size: ImageSize) -> RfbResult<Arc<Vec<Pixel>>> {
+        let buffer = try_zeroed_vec(size.area()).map_err(|_| VncError::ResourceLimit)?;
+        Ok(Arc::new(buffer))
+    }
+
     fn overwrite(&mut self, size: ImageSize) -> RfbResult<Raster<'_>> {
         if self.spare.is_empty() || Arc::get_mut(&mut self.spare).is_none() {
-            self.spare = Arc::new(size.pixels()?);
+            self.spare = Self::allocate(size)?;
         }
         let pixels = Arc::get_mut(&mut self.spare).unwrap();
         Ok(Raster { size, pixels })
@@ -156,7 +151,7 @@ impl Storage {
         let mut stale = std::mem::take(&mut self.stale);
         std::mem::swap(&mut self.current, &mut self.spare);
         if self.current.is_empty() || Arc::get_mut(&mut self.current).is_none() {
-            self.current = Arc::new(size.pixels()?);
+            self.current = Self::allocate(size)?;
             stale = Damage::from(Rect::from(size));
         }
         let pixels = Arc::get_mut(&mut self.current).unwrap();
@@ -166,6 +161,17 @@ impl Storage {
         }
         Ok(())
     }
+}
+
+enum Paint {
+    Bitmap(usize),
+    Solid(Pixel),
+    Copy(Rect),
+}
+
+struct Change {
+    rect: Rect,
+    paint: Paint,
 }
 
 #[derive(Clone, Copy)]
@@ -341,7 +347,7 @@ impl Framebuffer {
         if self.whole {
             std::mem::swap(&mut storage.current, &mut storage.spare);
         } else if storage.current.is_empty() {
-            storage.current = Arc::new(self.size.pixels()?);
+            storage.current = Storage::allocate(size)?;
             self.whole = true;
         } else if Arc::get_mut(&mut storage.current).is_none() {
             let first = self.changes.first().filter(|_| self.overlay.is_none());

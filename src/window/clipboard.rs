@@ -65,8 +65,6 @@ mod wayland {
     use wl_clipboard_rs::paste::Seat;
     use wl_clipboard_rs::watch::{CancelHandle, ClipboardType, Watcher};
 
-    struct Stop(CancelHandle);
-
     #[derive(Default)]
     pub(crate) struct Listener(Arc<OnceLock<Stop>>);
 
@@ -102,6 +100,8 @@ mod wayland {
             }
         }
     }
+
+    struct Stop(CancelHandle);
 
     impl Drop for Stop {
         fn drop(&mut self) {

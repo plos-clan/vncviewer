@@ -25,48 +25,6 @@ pub(super) enum Editor {
     Active(Draft),
 }
 
-#[derive(Default)]
-struct Batch {
-    preview: Option<ImeEvent>,
-    editing: bool,
-    interrupted: bool,
-    cleared: bool,
-    committed: bool,
-}
-
-impl Batch {
-    fn retain(&mut self, event: &mut Event) -> bool {
-        match event {
-            Event::Ime(ImeEvent::Preedit {
-                text,
-                active_range_chars,
-            }) => {
-                self.cleared = text.is_empty();
-                self.preview = (!self.cleared).then(|| ImeEvent::Preedit {
-                    text: mem::take(text),
-                    active_range_chars: active_range_chars.take(),
-                });
-                return false;
-            }
-            Event::Ime(ImeEvent::Commit(text)) => {
-                self.cleared = text.is_empty();
-                self.committed |= !self.cleared;
-                self.editing |= self.committed;
-                self.preview = None;
-                return !self.interrupted && !text.is_empty();
-            }
-            Event::WindowFocused(false) | Event::PointerButton { pressed: true, .. } => {
-                self.interrupted = true;
-            }
-            Event::Key { pressed: true, .. } => self.editing = true,
-            Event::Ime(ImeEvent::DeleteSurrounding { .. }) => self.editing = true,
-            Event::Text(_) | Event::Paste(_) | Event::Cut => self.editing = true,
-            _ => {}
-        }
-        true
-    }
-}
-
 impl Editor {
     pub fn begin(&mut self, ui: &Ui) -> bool {
         let owner = ui.memory(|m| m.focused());
@@ -154,6 +112,48 @@ impl Editor {
             .password(matches!(kind, Field::Password))
             .hint_text(hint);
         ui.add_sized(size, edit).labelled_by(label.id)
+    }
+}
+
+#[derive(Default)]
+struct Batch {
+    preview: Option<ImeEvent>,
+    editing: bool,
+    interrupted: bool,
+    cleared: bool,
+    committed: bool,
+}
+
+impl Batch {
+    fn retain(&mut self, event: &mut Event) -> bool {
+        match event {
+            Event::Ime(ImeEvent::Preedit {
+                text,
+                active_range_chars,
+            }) => {
+                self.cleared = text.is_empty();
+                self.preview = (!self.cleared).then(|| ImeEvent::Preedit {
+                    text: mem::take(text),
+                    active_range_chars: active_range_chars.take(),
+                });
+                return false;
+            }
+            Event::Ime(ImeEvent::Commit(text)) => {
+                self.cleared = text.is_empty();
+                self.committed |= !self.cleared;
+                self.editing |= self.committed;
+                self.preview = None;
+                return !self.interrupted && !text.is_empty();
+            }
+            Event::WindowFocused(false) | Event::PointerButton { pressed: true, .. } => {
+                self.interrupted = true;
+            }
+            Event::Key { pressed: true, .. } => self.editing = true,
+            Event::Ime(ImeEvent::DeleteSurrounding { .. }) => self.editing = true,
+            Event::Text(_) | Event::Paste(_) | Event::Cut => self.editing = true,
+            _ => {}
+        }
+        true
     }
 }
 

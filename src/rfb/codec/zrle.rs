@@ -2,7 +2,7 @@ use std::io::Read;
 use std::ops::Range;
 
 use super::color::Packing;
-use super::stream::{Block, Inflater};
+use super::stream::Block;
 use crate::frame::Pixel;
 use crate::rfb::framebuffer::Raster;
 use crate::rfb::memory::Buffer;
@@ -10,13 +10,47 @@ use crate::rfb::{RfbResult, VncError};
 
 const TILE: usize = 64;
 
-struct TileReader<'a> {
+pub(super) struct TileReader<'a> {
     block: Block<'a>,
     buffer: &'a mut [u8],
     ready: Range<usize>,
 }
 
 impl TileReader<'_> {
+    pub(super) fn decode(
+        block: Block<'_>,
+        target: Raster<'_>,
+        scratch: &mut Buffer,
+    ) -> RfbResult<()> {
+        let mut reader = TileReader {
+            block,
+            buffer: scratch.writable(TILE * TILE * 3 + 1)?,
+            ready: 0..0,
+        };
+        reader.tiles(target)?;
+        if !reader.ready.is_empty() {
+            return Err(VncError::InvalidImageData);
+        }
+        reader.block.finish()?;
+        Ok(())
+    }
+
+    fn tiles(&mut self, target: Raster<'_>) -> RfbResult<()> {
+        let [stride, _] = target.size.dimensions();
+        let mut palette = [Pixel([0; 4]); 127];
+        for band in target.pixels.chunks_mut(stride * TILE) {
+            let height = band.len() / stride;
+            for x in (0..stride).step_by(TILE) {
+                let width = (stride - x).min(TILE);
+                let rows = band.chunks_exact_mut(stride);
+                let target = rows.map(|row| &mut row[x..x + width]);
+                let tile = Tile::read(self, &mut palette)?;
+                tile.decode(self, target, [width, height])?;
+            }
+        }
+        Ok(())
+    }
+
     fn take(&mut self, length: usize) -> RfbResult<&[u8]> {
         if self.ready.start + length > self.ready.end {
             self.refill(length)?;
@@ -52,40 +86,16 @@ impl TileReader<'_> {
         let rgb: [u8; 3] = self.take(3)?.try_into().unwrap();
         Ok(rgb.into())
     }
-}
 
-impl Inflater {
-    pub(super) fn decode_zrle(
+    fn packed<'r>(
         &mut self,
-        input: &[u8],
-        target: Raster<'_>,
-        scratch: &mut Buffer,
+        mode: Packing,
+        rows: impl Iterator<Item = &'r mut [Pixel]>,
+        palette: &[Pixel],
     ) -> RfbResult<()> {
-        let mut reader = TileReader {
-            block: self.reader(input)?,
-            buffer: scratch.writable(TILE * TILE * 3 + 1)?,
-            ready: 0..0,
-        };
-        Self::tiles(&mut reader, target)?;
-        if !reader.ready.is_empty() {
-            return Err(VncError::InvalidImageData);
-        }
-        reader.block.finish()?;
-        Ok(())
-    }
-
-    fn tiles(reader: &mut TileReader<'_>, target: Raster<'_>) -> RfbResult<()> {
-        let [stride, _] = target.size.dimensions();
-        let mut palette = [Pixel([0; 4]); 127];
-        for band in target.pixels.chunks_mut(stride * TILE) {
-            let height = band.len() / stride;
-            for x in (0..stride).step_by(TILE) {
-                let width = (stride - x).min(TILE);
-                let rows = band.chunks_exact_mut(stride);
-                let target = rows.map(|row| &mut row[x..x + width]);
-                let tile = Tile::read(reader, &mut palette)?;
-                tile.decode(reader, target, [width, height])?;
-            }
+        for row in rows {
+            let packed = self.take(mode.row_bytes(row.len()))?;
+            mode.expand(palette, packed, row)?;
         }
         Ok(())
     }
@@ -132,7 +142,7 @@ impl<'a> Tile<'a> {
                 rows.for_each(|row| row.fill(color));
                 return Ok(());
             }
-            Self::Packed(mode, colors) => return mode.read_tile(reader, rows, colors),
+            Self::Packed(mode, colors) => return reader.packed(mode, rows, colors),
             Self::Runs(palette) => palette,
         };
         let mut remaining = width * height;
@@ -182,17 +192,42 @@ impl<'a> Tile<'a> {
     }
 }
 
-impl Packing {
-    fn read_tile<'r>(
-        self,
-        reader: &mut TileReader<'_>,
-        rows: impl Iterator<Item = &'r mut [Pixel]>,
-        palette: &[Pixel],
-    ) -> RfbResult<()> {
-        for row in rows {
-            let packed = reader.take(self.row_bytes(row.len()))?;
-            self.expand(palette, packed, row)?;
-        }
-        Ok(())
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frame::ImageSize;
+    use crate::rfb::codec::stream::Inflater;
+    use crate::rfb::protocol::Compression;
+
+    #[test]
+    fn partial_tile_reads_one_palette_index_per_row_and_rejects_extra_data() {
+        let size = ImageSize::new(65, 2).unwrap();
+        let mut scratch = Buffer::default();
+        let mut decode = |data: &[u8]| -> RfbResult<_> {
+            let mut encoded = [0; 128];
+            let length = zstd_safe::compress(&mut encoded[..], data, 1).unwrap();
+            let mut stream = Inflater::New(Compression::Zstd);
+            let block = stream.reader(&encoded[..length]).unwrap();
+            let mut pixels = [Pixel([0; 4]); 130];
+            let target = Raster {
+                size,
+                pixels: &mut pixels,
+            };
+            TileReader::decode(block, target, &mut scratch)?;
+            Ok(pixels)
+        };
+        let solid = [1, 10, 20, 30];
+        let palette = [2, 1, 2, 3, 4, 5, 6];
+        let mut data = Vec::from(solid);
+        data.extend(palette);
+        data.extend([0x80, 0]);
+        let pixels = decode(&data).unwrap();
+        let background = Pixel::from([10, 20, 30]);
+        assert_eq!(pixels[..64], [background; 64]);
+        assert_eq!(pixels[64], Pixel::from([4, 5, 6]));
+        assert_eq!(pixels[65..129], [background; 64]);
+        assert_eq!(pixels[129], Pixel::from([1, 2, 3]));
+        data.push(0);
+        assert!(matches!(decode(&data), Err(VncError::InvalidImageData)));
     }
 }

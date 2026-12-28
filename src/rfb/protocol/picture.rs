@@ -1,13 +1,13 @@
 use bytes::BufMut;
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use super::encoding::{CONTINUOUS_UPDATES, COPY_RECT, DESKTOP_SIZE, FENCE, LAST_RECT};
 use super::encoding::{H264, PAGE, PLANAR, RAW, TIGHT, TIGHT_ZSTD, ZRLE, ZSTD_RLE};
 use super::{FrameRequest, UpdateCommand};
 use crate::frame::ImageSize;
 use crate::rfb::RfbResult;
-use crate::rfb::memory::TextRead;
+use crate::rfb::memory::{METADATA_BYTES, TextRead};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub(crate) enum PictureMode {
@@ -43,7 +43,7 @@ impl PictureMode {
     ) -> RfbResult<ImageSize> {
         stream.write_u8(1).await?;
         stream.flush().await?;
-        let screen = ImageSize::server_init(stream).await?;
+        let screen = Self::server_init(stream).await?;
         let request = UpdateCommand::Request(FrameRequest::Full(screen)).packet();
         let hints: &[i32] = match self {
             Self::Balanced => &[H264, Self::COMPRESSION + 2, Self::QUALITY + 6],
@@ -65,6 +65,16 @@ impl PictureMode {
         let len = Self::INIT_BYTES - output.len();
         stream.write_all(&packet[..len]).await?;
         stream.flush().await?;
+        Ok(screen)
+    }
+
+    async fn server_init(stream: &mut impl TextRead) -> RfbResult<ImageSize> {
+        let width = stream.read_u16().await?;
+        let height = stream.read_u16().await?;
+        let screen = super::image_size(width, height)?;
+        stream.read_exact(&mut [0; 16]).await?;
+        let name = stream.read_text(METADATA_BYTES).await?;
+        tracing::info!("VNC connected: {name}");
         Ok(screen)
     }
 }

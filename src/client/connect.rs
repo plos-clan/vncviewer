@@ -22,49 +22,6 @@ struct ConnectionProfile {
     picture: PictureMode,
 }
 
-impl PictureMode {
-    fn caption(self) -> &'static str {
-        match self {
-            Self::Balanced => "Balanced",
-            Self::LowBandwidth => "Low bandwidth",
-            Self::Lossless => "Lossless",
-        }
-    }
-
-    fn choices(&mut self, ui: &mut Ui) -> bool {
-        for mode in [Self::Balanced, Self::LowBandwidth, Self::Lossless] {
-            let row = ui.selectable_value(self, mode, mode.caption());
-            if ui.is_sizing_pass() && mode == *self {
-                row.request_focus();
-            }
-            if row.clicked() {
-                ui.close();
-                return true;
-            }
-        }
-        false
-    }
-}
-
-impl egui::Widget for &mut PictureMode {
-    fn ui(self, ui: &mut Ui) -> egui::Response {
-        let label = ui.label("Picture quality");
-        let selected = *self;
-        let picker = ComboBox::from_id_salt("picture_quality")
-            .width(ui.available_width())
-            .selected_text(selected.caption());
-        let menu = picker.show_ui(ui, |ui| self.choices(ui));
-        let mut response = menu.response.labelled_by(label.id);
-        if menu.inner == Some(true) {
-            response.request_focus();
-        }
-        if *self != selected {
-            response.mark_changed();
-        }
-        response
-    }
-}
-
 impl ConnectionProfile {
     fn endpoint(&self) -> (&str, &str, &str) {
         (self.address.trim(), self.port.trim(), self.username.trim())
@@ -126,6 +83,41 @@ impl ConnectionProfile {
         !editing && (address.lost_focus() || port.lost_focus())
     }
 
+    fn picture_quality(&mut self, ui: &mut Ui) -> egui::Response {
+        use PictureMode::{Balanced, Lossless, LowBandwidth};
+        let caption = |mode| match mode {
+            Balanced => "Balanced",
+            LowBandwidth => "Low bandwidth",
+            Lossless => "Lossless",
+        };
+        let label = ui.label("Picture quality");
+        let selected = self.picture;
+        let picker = ComboBox::from_id_salt("picture_quality")
+            .width(ui.available_width())
+            .selected_text(caption(selected));
+        let menu = picker.show_ui(ui, |ui| {
+            for mode in [Balanced, LowBandwidth, Lossless] {
+                let row = ui.selectable_value(&mut self.picture, mode, caption(mode));
+                if ui.is_sizing_pass() && mode == self.picture {
+                    row.request_focus();
+                }
+                if row.clicked() {
+                    ui.close();
+                    return true;
+                }
+            }
+            false
+        });
+        let mut response = menu.response.labelled_by(label.id);
+        if menu.inner == Some(true) {
+            response.request_focus();
+        }
+        if self.picture != selected {
+            response.mark_changed();
+        }
+        response
+    }
+
     fn ui(&mut self, ui: &mut Ui, editor: &mut Editor) -> bool {
         let hint = if self.name.is_empty() {
             self.default_name()
@@ -136,7 +128,7 @@ impl ConnectionProfile {
         ui.add_space(4.0);
         let endpoint = ui.horizontal(|ui| self.endpoint_fields(ui, editor)).inner;
         ui.add_space(4.0);
-        let picture = ui.add(&mut self.picture);
+        let picture = self.picture_quality(ui);
         ui.add_space(4.0);
         let user = editor.field(ui, Field::Username, &mut self.username);
         ui.add_space(4.0);

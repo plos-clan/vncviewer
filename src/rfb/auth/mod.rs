@@ -1,3 +1,5 @@
+mod vencrypt;
+
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
@@ -9,16 +11,7 @@ use tokio::net::{TcpStream, lookup_host};
 
 use super::memory::{METADATA_BYTES, TextRead};
 use super::{RfbResult, VncError};
-mod vencrypt;
-
-use vencrypt::VncStream;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Version {
-    V3_3,
-    V3_7,
-    V3_8,
-}
+use vencrypt::{VeNCrypt, VncStream};
 
 const NONE: u8 = 1;
 const PASSWORD: u8 = 2;
@@ -122,6 +115,13 @@ impl Greeting {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Version {
+    V3_3,
+    V3_7,
+    V3_8,
+}
+
 impl Version {
     async fn negotiate(self, stream: &mut TcpStream) -> RfbResult<Security> {
         let banner = match self {
@@ -191,7 +191,7 @@ impl Credentials {
             }
             Security::VeNCrypt => {
                 stream.write_u8(VENCRYPT).await?;
-                self.vencrypt(stream, hostname).await?
+                VeNCrypt::connect(self, stream, hostname).await?
             }
             Security::VncPassword(mut challenge) => {
                 self.respond(&mut challenge)?;

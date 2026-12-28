@@ -14,6 +14,17 @@ struct Transfer {
     read: Option<oneshot::Sender<Option<String>>>,
 }
 
+impl Transfer {
+    fn run(self, clipboard: &mut Clipboard) -> bool {
+        if let Some(text) = self.write {
+            clipboard.write(&text);
+        }
+        let Some(reply) = self.read.filter(|reply| !reply.is_closed()) else {
+            return false;
+        };
+        reply.send(clipboard.read()).is_ok()
+    }
+}
 struct Read {
     reply: oneshot::Receiver<Option<String>>,
     deadline: Option<Instant>,
@@ -125,17 +136,5 @@ impl ClipboardSync {
         }
         input.resume(changed);
         None
-    }
-}
-
-impl Transfer {
-    fn run(self, clipboard: &mut Clipboard) -> bool {
-        if let Some(text) = self.write {
-            clipboard.write(&text);
-        }
-        let Some(reply) = self.read.filter(|reply| !reply.is_closed()) else {
-            return false;
-        };
-        reply.send(clipboard.read()).is_ok()
     }
 }

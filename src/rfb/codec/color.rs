@@ -1,12 +1,6 @@
 use crate::frame::Pixel;
 use crate::rfb::{RfbResult, VncError};
 
-impl From<[u8; 3]> for Pixel {
-    fn from([r, g, b]: [u8; 3]) -> Self {
-        Self([r, g, b, 255])
-    }
-}
-
 #[derive(Clone, Copy)]
 pub(super) enum Packing {
     Bit = 1,

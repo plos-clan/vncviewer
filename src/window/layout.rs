@@ -6,7 +6,7 @@ use winit::platform::wayland::WindowAttributesExtWayland;
 use winit::platform::windows::{MonitorHandleExtWindows, WindowAttributesExtWindows};
 use winit::window::{WindowAttributes, WindowButtons};
 
-use super::{NativeWindow, Window};
+use super::NativeWindow;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Layout {
@@ -27,6 +27,30 @@ impl Layout {
         #[cfg(windows)]
         let attributes = attributes.with_class_name("VNCVIEWER");
         attributes
+    }
+
+    pub(super) fn apply(self, native: &NativeWindow) -> PhysicalSize<u32> {
+        let size = match self {
+            Self::Fixed(size) => {
+                native.set_maximized(false);
+                let buttons = WindowButtons::CLOSE | WindowButtons::MINIMIZE;
+                native.set_enabled_buttons(buttons);
+                native.set_min_inner_size(Some(size));
+                native.set_max_inner_size(Some(size));
+                size.into()
+            }
+            Self::Desktop(size) => {
+                native.set_enabled_buttons(WindowButtons::all());
+                native.set_min_inner_size(None::<Size>);
+                native.set_max_inner_size(None::<Size>);
+                let work = native.current_monitor().map(WorkArea::from);
+                let fitted = work.map_or(size, |area| area.fit(native, size));
+                Size::Physical(fitted)
+            }
+        };
+        native
+            .request_inner_size(size)
+            .unwrap_or_else(|| native.inner_size())
     }
 }
 
@@ -92,37 +116,5 @@ impl WorkArea {
             }
         }
         size
-    }
-}
-
-impl Window {
-    pub(crate) fn set_layout(&mut self, layout: Layout) {
-        if self.layout == layout {
-            return;
-        }
-        self.layout = layout;
-        let native = &self.native;
-        let size = match layout {
-            Layout::Fixed(size) => {
-                native.set_maximized(false);
-                let buttons = WindowButtons::CLOSE | WindowButtons::MINIMIZE;
-                native.set_enabled_buttons(buttons);
-                native.set_min_inner_size(Some(size));
-                native.set_max_inner_size(Some(size));
-                size.into()
-            }
-            Layout::Desktop(size) => {
-                native.set_enabled_buttons(WindowButtons::all());
-                native.set_min_inner_size(None::<Size>);
-                native.set_max_inner_size(None::<Size>);
-                let work = native.current_monitor().map(WorkArea::from);
-                let fitted = work.map_or(size, |area| area.fit(native, size));
-                Size::Physical(fitted)
-            }
-        };
-        let actual = native
-            .request_inner_size(size)
-            .unwrap_or_else(|| native.inner_size());
-        self.resize(actual);
     }
 }

@@ -1,3 +1,4 @@
+use super::image_size;
 use crate::frame::{ImageSize, Rect};
 use crate::rfb::{RfbResult, VncError};
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -73,8 +74,8 @@ impl Rectangle {
         let [x, y, width, height] = fields.map(u16::from_be_bytes);
         let encoding = input.read_i32().await?;
         let region = || {
-            let size = ImageSize::new(width, height)?;
-            Rect::within([x, y], size, screen)
+            let size = image_size(width, height)?;
+            Rect::within([x, y], size, screen).ok_or(VncError::InvalidImageData)
         };
         if encoding == H264 {
             let length = input.read_u32().await? as usize;
@@ -119,11 +120,13 @@ impl Rectangle {
                 return Ok(Self::Overlay { rect, generation });
             }
             LAST_RECT => return Ok(Self::LastRect),
-            DESKTOP_SIZE => return ImageSize::new(width, height).map(Self::DesktopSize),
+            DESKTOP_SIZE => return image_size(width, height).map(Self::DesktopSize),
             COPY_RECT => {
                 let target = region()?;
                 let origin = [input.read_u16().await?, input.read_u16().await?];
-                let source = Rect::within(origin, target.size, screen)?;
+                let Some(source) = Rect::within(origin, target.size, screen) else {
+                    return Err(VncError::InvalidImageData);
+                };
                 return Ok(Self::Copy { source, target });
             }
             PLANAR => Image::Planar(region()?),

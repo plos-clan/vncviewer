@@ -34,7 +34,7 @@ impl Canvas<'_> {
     }
 }
 
-impl Region for Rect {
+impl Region for emath::Rect {
     fn join(self, other: Self) -> (Self, f32) {
         let union = self.union(other);
         let cost = union.area() - self.area() - other.area();
@@ -42,22 +42,28 @@ impl Region for Rect {
     }
 }
 
-impl Damage<Rect> {
+struct Layers {
+    desktop: Rect,
+    overlay: Rect,
+    changed: Damage<Rect>,
+}
+
+impl Layers {
     fn include(&mut self, bounds: Rect) {
         if bounds.is_positive() {
             let pixels = Rect::from_min_max(bounds.min.floor(), bounds.max.ceil());
-            self.add(pixels);
+            self.changed.add(pixels);
         }
     }
 
-    fn repair(&self, last: Option<&Layers>, age: u8, screen: Rect) -> Self {
+    fn repair(&self, last: Option<&Self>, age: u8, screen: Rect) -> Damage<Rect> {
         if age == 1 && last.is_some() {
-            return self.clone();
+            return self.changed.clone();
         }
         let Some(previous) = last.filter(|_| age == 2) else {
-            return Self::from(screen);
+            return Damage::from(screen);
         };
-        let mut repair = self.clone();
+        let mut repair = self.changed.clone();
         for &region in &previous.changed.regions {
             repair.add(region);
         }
@@ -65,7 +71,7 @@ impl Damage<Rect> {
     }
 
     fn exposed(&self, screen: Rect, _window: &Window) -> SmallVec<[softbuffer::Rect; 8]> {
-        let mut regions = self.regions.as_slice();
+        let mut regions = self.changed.regions.as_slice();
         if regions.is_empty() {
             regions = std::slice::from_ref(&screen);
         }
@@ -92,12 +98,6 @@ impl Damage<Rect> {
             })
             .collect()
     }
-}
-
-struct Layers {
-    desktop: Rect,
-    overlay: Rect,
-    changed: Damage<Rect>,
 }
 
 pub(crate) struct Overlay {
@@ -186,24 +186,26 @@ impl Scene<'_> {
         let overlay = self
             .overlay
             .map_or(Rect::NOTHING, |layer| layer.bounds.intersect(screen));
-        let mut changed = Damage::default();
-        if let Some(last) = last.filter(|last| last.desktop == desktop) {
-            let refreshed = self.overlay.is_some_and(|layer| layer.changed);
-            if last.overlay != overlay || refreshed {
-                changed.include(last.overlay);
-                changed.include(overlay);
-            }
-            if let Some(image) = &self.desktop {
-                image.damage(&mut changed, screen);
-            }
-        } else {
-            changed.add(screen);
-        }
-        Layers {
+        let mut layers = Layers {
             desktop,
             overlay,
-            changed,
+            changed: Damage::default(),
+        };
+        let Some(last) = last.filter(|last| last.desktop == desktop) else {
+            layers.changed.add(screen);
+            return layers;
+        };
+        let refreshed = self.overlay.is_some_and(|layer| layer.changed);
+        if last.overlay != overlay || refreshed {
+            layers.include(last.overlay);
+            layers.include(overlay);
         }
+        if let Some(image) = &self.desktop {
+            for bounds in image.damage(screen) {
+                layers.include(bounds);
+            }
+        }
+        layers
     }
 
     fn compose(self, mut canvas: Canvas<'_>, repair: Damage<Rect>, scale: &mut Resizer) {
@@ -276,13 +278,13 @@ impl Painter {
         let layers = scene.measure(previous, screen);
         let window = self.surface.window().clone();
         let mut buffer = self.surface.buffer_mut()?;
-        let repair = layers.changed.repair(previous, buffer.age(), screen);
+        let repair = layers.repair(previous, buffer.age(), screen);
         let canvas = Canvas {
             pixels: &mut buffer,
             bounds: screen,
         };
         scene.compose(canvas, repair, &mut self.resizer);
-        let damage = layers.changed.exposed(screen, &window);
+        let damage = layers.exposed(screen, &window);
         window.pre_present_notify();
         buffer.present_with_damage(&damage)?;
         self.last = Some(layers);

@@ -3,6 +3,24 @@ use std::num::NonZeroU16;
 use super::Region;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct ImageSize([NonZeroU16; 2]);
+
+impl ImageSize {
+    pub fn new(width: u16, height: u16) -> Option<Self> {
+        Some(Self([NonZeroU16::new(width)?, NonZeroU16::new(height)?]))
+    }
+
+    pub fn dimensions(self) -> [usize; 2] {
+        self.0.map(|axis| usize::from(axis.get()))
+    }
+
+    pub fn area(self) -> usize {
+        let [width, height] = self.dimensions();
+        width * height
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct Rect {
     pub origin: [u16; 2],
     pub size: ImageSize,
@@ -18,12 +36,17 @@ impl From<ImageSize> for Rect {
 }
 
 impl Rect {
-    pub(crate) fn offset(self, stride: usize) -> usize {
+    pub fn within(origin: [u16; 2], size: ImageSize, screen: ImageSize) -> Option<Self> {
+        let rect = Self { origin, size };
+        Self::from(screen).covers(rect).then_some(rect)
+    }
+
+    pub fn offset(self, stride: usize) -> usize {
         let [x, y] = self.origin.map(usize::from);
         y * stride + x
     }
 
-    pub(crate) fn covers(self, other: Self) -> bool {
+    pub fn covers(self, other: Self) -> bool {
         let [x, y] = self.origin;
         let [left, top] = other.origin;
         if left < x || top < y {
@@ -32,20 +55,6 @@ impl Rect {
         let [width, height] = self.size.dimensions();
         let [w, h] = other.size.dimensions();
         usize::from(left - x) + w <= width && usize::from(top - y) + h <= height
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) struct ImageSize(pub(crate) [NonZeroU16; 2]);
-
-impl ImageSize {
-    pub(crate) fn dimensions(self) -> [usize; 2] {
-        self.0.map(|axis| usize::from(axis.get()))
-    }
-
-    pub(crate) fn area(self) -> usize {
-        let [width, height] = self.dimensions();
-        width * height
     }
 }
 

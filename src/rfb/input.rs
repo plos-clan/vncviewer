@@ -27,12 +27,9 @@ pub(super) trait UpdateSource {
     async fn next_request(&self) -> UpdateCommand;
 }
 
-pub(crate) struct Input {
-    queue: Weak<InputQueue>,
-    overflow: Option<oneshot::Sender<()>>,
-    samples: Samples,
-    pointer: Option<Pointer>,
-    deferred: Option<SmallVec<[InputEvent; 4]>>,
+struct Repeat {
+    key: Keysym,
+    expires: Instant,
 }
 
 #[derive(Default)]
@@ -41,30 +38,127 @@ struct Samples {
     repeat: Option<Repeat>,
 }
 
-struct Repeat {
-    key: Keysym,
-    expires: Instant,
+pub(crate) struct Input {
+    queue: Weak<InputQueue>,
+    overflow: Option<oneshot::Sender<()>>,
+    samples: Samples,
+    pointer: Option<Pointer>,
+    deferred: Option<SmallVec<[InputEvent; 4]>>,
 }
 
-pub(super) struct InputReceiver {
-    pub queue: Arc<InputQueue>,
-    batch: Vec<InputEvent>,
+impl Input {
+    pub(super) fn channel(overflow: oneshot::Sender<()>) -> (Self, InputReceiver) {
+        let queue = Arc::<InputQueue>::default();
+        let input = Self {
+            queue: Arc::downgrade(&queue),
+            overflow: Some(overflow),
+            samples: Samples::default(),
+            pointer: None,
+            deferred: None,
+        };
+        let receiver = InputReceiver {
+            queue,
+            batch: Vec::new(),
+        };
+        (input, receiver)
+    }
+
+    pub(crate) fn key(&mut self, stroke: KeyStroke) {
+        match stroke {
+            KeyStroke::Repeat(key) => {
+                self.samples.repeat = Some(Repeat {
+                    key,
+                    expires: Instant::now() + GRACE,
+                });
+            }
+            _ => self.publish(InputEvent::Key(stroke)),
+        }
+    }
+
+    pub(crate) fn cancel_repeat(&mut self, symbol: Keysym) {
+        let matches = |r: &mut Repeat| r.key == symbol;
+        self.samples.repeat.take_if(matches);
+        if let Some(queue) = self.queue.upgrade() {
+            queue.backlog.lock().unwrap().pending.take_if(matches);
+        }
+    }
+
+    pub(crate) fn flush_samples(&mut self) {
+        if self.deferred.is_some() {
+            return;
+        }
+        if self.samples.motion.is_some() || self.samples.repeat.is_some() {
+            let samples = mem::take(&mut self.samples);
+            self.send(samples, []);
+        }
+    }
+
+    pub(crate) fn defer(&mut self) {
+        self.flush_samples();
+        self.deferred.get_or_insert_default();
+    }
+
+    pub(crate) fn resume(&mut self, text: Option<Arc<String>>) {
+        let text = text.filter(|s| s.len() <= TEXT_BYTES);
+        let clipboard = text.map(InputEvent::Clipboard);
+        if let Some(pending) = self.deferred.take() {
+            let batch = clipboard.into_iter().chain(pending);
+            self.send(Samples::default(), batch);
+        } else if let Some(event) = clipboard {
+            self.publish(event);
+        }
+    }
+
+    fn publish(&mut self, event: InputEvent) {
+        let samples = mem::take(&mut self.samples);
+        let Some(deferred) = &mut self.deferred else {
+            return self.send(samples, [event]);
+        };
+        if size_of_val(deferred.as_slice()) >= INPUT_BYTES {
+            return self.close_on_overflow();
+        }
+        if let Some(point) = samples.motion {
+            deferred.push(InputEvent::Motion {
+                point,
+                serial: None,
+            });
+        }
+        deferred.push(event);
+    }
+
+    fn send(&mut self, samples: Samples, events: impl IntoIterator<Item = InputEvent>) {
+        let Some(queue) = self.queue.upgrade() else {
+            return;
+        };
+        if queue.publish(samples, events).is_err() {
+            self.close_on_overflow();
+        }
+    }
+
+    fn close_on_overflow(&mut self) {
+        self.queue = Weak::new();
+        if let Some(overflow) = self.overflow.take() {
+            let _ = overflow.send(());
+        }
+    }
 }
 
-#[derive(Default)]
-pub(super) struct InputQueue {
-    pub datagram: Notify,
-    pub receipts: watch::Sender<[u8; UpdateCommand::BYTES]>,
-    backlog: Mutex<Backlog>,
-    ready: Notify,
-}
+impl PointerInput for Input {
+    fn pointer(&self) -> Option<Pointer> {
+        self.pointer
+    }
 
-#[derive(Default)]
-struct Backlog {
-    history: History,
-    events: Vec<InputEvent>,
-    used: usize,
-    pending: Option<Repeat>,
+    fn set_pointer(&mut self, pointer: Pointer) {
+        let previous = self.pointer.replace(pointer);
+        if previous == Some(pointer) {
+            return;
+        }
+        if pointer.buttons == previous.map_or(0, |sample| sample.buttons) {
+            self.samples.motion = Some(pointer);
+        } else {
+            self.publish(InputEvent::Buttons(pointer));
+        }
+    }
 }
 
 #[derive(Default)]
@@ -117,6 +211,14 @@ impl History {
     }
 }
 
+#[derive(Default)]
+struct Backlog {
+    history: History,
+    events: Vec<InputEvent>,
+    used: usize,
+    pending: Option<Repeat>,
+}
+
 impl Backlog {
     fn push(&mut self, event: InputEvent) -> RfbResult<()> {
         let payload = match &event {
@@ -153,6 +255,14 @@ enum Batch {
     Events(usize),
     Tap { packet: [u8; 16], written: usize },
     Empty,
+}
+
+#[derive(Default)]
+pub(super) struct InputQueue {
+    pub datagram: Notify,
+    pub receipts: watch::Sender<[u8; UpdateCommand::BYTES]>,
+    backlog: Mutex<Backlog>,
+    ready: Notify,
 }
 
 impl InputQueue {
@@ -296,119 +406,9 @@ impl InputQueue {
     }
 }
 
-impl Input {
-    pub(super) fn channel(overflow: oneshot::Sender<()>) -> (Self, InputReceiver) {
-        let queue = Arc::<InputQueue>::default();
-        let input = Self {
-            queue: Arc::downgrade(&queue),
-            overflow: Some(overflow),
-            samples: Samples::default(),
-            pointer: None,
-            deferred: None,
-        };
-        let receiver = InputReceiver {
-            queue,
-            batch: Vec::new(),
-        };
-        (input, receiver)
-    }
-
-    pub(crate) fn key(&mut self, stroke: KeyStroke) {
-        match stroke {
-            KeyStroke::Repeat(key) => {
-                self.samples.repeat = Some(Repeat {
-                    key,
-                    expires: Instant::now() + GRACE,
-                });
-            }
-            _ => self.publish(InputEvent::Key(stroke)),
-        }
-    }
-
-    pub(crate) fn cancel_repeat(&mut self, symbol: Keysym) {
-        let matches = |r: &mut Repeat| r.key == symbol;
-        self.samples.repeat.take_if(matches);
-        if let Some(queue) = self.queue.upgrade() {
-            queue.backlog.lock().unwrap().pending.take_if(matches);
-        }
-    }
-
-    pub(crate) fn flush_samples(&mut self) {
-        if self.deferred.is_some() {
-            return;
-        }
-        if self.samples.motion.is_some() || self.samples.repeat.is_some() {
-            let samples = mem::take(&mut self.samples);
-            self.send(samples, []);
-        }
-    }
-
-    pub(crate) fn defer(&mut self) {
-        self.flush_samples();
-        self.deferred.get_or_insert_default();
-    }
-
-    pub(crate) fn resume(&mut self, text: Option<Arc<String>>) {
-        let text = text.filter(|s| s.len() <= TEXT_BYTES);
-        let clipboard = text.map(InputEvent::Clipboard);
-        if let Some(pending) = self.deferred.take() {
-            let batch = clipboard.into_iter().chain(pending);
-            self.send(Samples::default(), batch);
-        } else if let Some(event) = clipboard {
-            self.publish(event);
-        }
-    }
-
-    fn publish(&mut self, event: InputEvent) {
-        let samples = mem::take(&mut self.samples);
-        let Some(deferred) = &mut self.deferred else {
-            return self.send(samples, [event]);
-        };
-        if size_of_val(deferred.as_slice()) >= INPUT_BYTES {
-            return self.close_on_overflow();
-        }
-        if let Some(point) = samples.motion {
-            deferred.push(InputEvent::Motion {
-                point,
-                serial: None,
-            });
-        }
-        deferred.push(event);
-    }
-
-    fn send(&mut self, samples: Samples, events: impl IntoIterator<Item = InputEvent>) {
-        let Some(queue) = self.queue.upgrade() else {
-            return;
-        };
-        if queue.publish(samples, events).is_err() {
-            self.close_on_overflow();
-        }
-    }
-
-    fn close_on_overflow(&mut self) {
-        self.queue = Weak::new();
-        if let Some(overflow) = self.overflow.take() {
-            let _ = overflow.send(());
-        }
-    }
-}
-
-impl PointerInput for Input {
-    fn pointer(&self) -> Option<Pointer> {
-        self.pointer
-    }
-
-    fn set_pointer(&mut self, pointer: Pointer) {
-        let previous = self.pointer.replace(pointer);
-        if previous == Some(pointer) {
-            return;
-        }
-        if pointer.buttons == previous.map_or(0, |sample| sample.buttons) {
-            self.samples.motion = Some(pointer);
-        } else {
-            self.publish(InputEvent::Buttons(pointer));
-        }
-    }
+pub(super) struct InputReceiver {
+    pub queue: Arc<InputQueue>,
+    batch: Vec<InputEvent>,
 }
 
 impl InputReceiver {

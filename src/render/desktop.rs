@@ -3,7 +3,7 @@ use fast_image_resize::images::{CroppedImageMut, Image, ImageRef};
 use fast_image_resize::{Filter, FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
 
 use super::Canvas;
-use crate::frame::{Damage, Frame, Pixel};
+use crate::frame::{Frame, Pixel};
 
 pub(crate) struct Desktop {
     pub(crate) transform: RectTransform,
@@ -23,7 +23,7 @@ impl Desktop {
         Self { transform, frame }
     }
 
-    pub(super) fn damage(&self, changed: &mut Damage<Rect>, screen: Rect) {
+    pub(super) fn damage(&self, screen: Rect) -> impl Iterator<Item = Rect> {
         let visible = self.transform.to().intersect(screen);
         let scale = self.transform.scale();
         let pad = if scale == Vec2::splat(1.0) {
@@ -31,13 +31,13 @@ impl Desktop {
         } else {
             scale.max_elem().ceil().max(1.0)
         };
-        for region in &self.frame.damage.regions {
+        self.frame.damage.regions.iter().map(move |region| {
             let [x, y] = region.origin.map(f32::from);
             let size = region.size.dimensions().map(|n| n as f32);
             let source = Rect::from_min_size(Pos2::new(x, y), size.into());
             let bounds = self.transform.transform_rect(source).expand(pad);
-            changed.include(bounds.intersect(visible));
-        }
+            bounds.intersect(visible)
+        })
     }
 
     pub(super) fn paint(&self, canvas: &mut Canvas<'_>, clip: Rect, fir: &mut Resizer) {

@@ -82,6 +82,13 @@ impl Window {
         })
     }
 
+    pub(crate) fn set_layout(&mut self, layout: Layout) {
+        if self.layout != layout {
+            self.layout = layout;
+            self.resize(layout.apply(&self.native));
+        }
+    }
+
     fn resize(&mut self, size: PhysicalSize<u32>) {
         if self.size == size {
             return;
