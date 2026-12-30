@@ -73,9 +73,8 @@ pub(super) fn system() -> FontDefinitions {
     for font in found {
         let data = match font.source {
             FoundFontSource::Path(path) => {
-                let file = files
-                    .entry(path)
-                    .or_insert_with_key(|p| FontFile::load(p).ok());
+                let entry = files.entry(path);
+                let file = entry.or_insert_with_key(|p| FontFile::load(p).ok());
                 file.as_ref().and_then(|file| file.face(&font.family))
             }
             FoundFontSource::Bytes(bytes) => {

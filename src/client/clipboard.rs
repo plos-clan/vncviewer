@@ -6,7 +6,7 @@ use tokio::sync::oneshot;
 use tokio::sync::oneshot::error::TryRecvError;
 
 use crate::rfb::Input;
-use crate::window::{Clipboard, Wake, Window};
+use crate::window::{Clipboard, Wake, WakeProxy, Window};
 
 #[derive(Default)]
 struct Transfer {
@@ -15,16 +15,19 @@ struct Transfer {
 }
 
 impl Transfer {
-    fn run(self, clipboard: &mut Clipboard) -> bool {
+    fn run(self, clipboard: &mut Clipboard, signal: &WakeProxy) {
         if let Some(text) = self.write {
             clipboard.write(&text);
         }
         let Some(reply) = self.read.filter(|reply| !reply.is_closed()) else {
-            return false;
+            return;
         };
-        reply.send(clipboard.read()).is_ok()
+        if reply.send(clipboard.read()).is_ok() {
+            let _ = signal.send_event(Wake::Input);
+        }
     }
 }
+
 struct Read {
     reply: oneshot::Receiver<Option<String>>,
     deadline: Option<Instant>,
@@ -39,7 +42,7 @@ pub(super) struct ClipboardSync {
 }
 
 impl ClipboardSync {
-    pub fn new(window: &Window) -> Self {
+    pub(super) fn new(window: &Window) -> Self {
         let pending = Arc::<Mutex<Transfer>>::default();
         let jobs = Arc::downgrade(&pending);
         let (wake, requests) = mpsc::sync_channel(1);
@@ -52,9 +55,7 @@ impl ClipboardSync {
             for () in requests {
                 let Some(jobs) = jobs.upgrade() else { break };
                 let job = mem::take(&mut *jobs.lock().unwrap());
-                if job.run(&mut clipboard) {
-                    let _ = signal.send_event(Wake::Input);
-                }
+                job.run(&mut clipboard, &signal);
             }
         });
         Self {
@@ -66,14 +67,14 @@ impl ClipboardSync {
         }
     }
 
-    pub fn reconnect(&mut self) {
+    pub(super) fn reconnect(&mut self) {
         self.local = None;
         self.shared = None;
         *self.pending.lock().unwrap() = Transfer::default();
         self.refresh();
     }
 
-    pub fn focus(&mut self, focused: bool, input: &mut Input) {
+    pub(super) fn focus(&mut self, focused: bool, input: &mut Input) {
         self.focused = focused;
         if focused {
             self.refresh();
@@ -83,7 +84,7 @@ impl ClipboardSync {
         }
     }
 
-    pub fn refresh(&mut self) {
+    pub(super) fn refresh(&mut self) {
         if !self.focused {
             return;
         }
@@ -96,7 +97,7 @@ impl ClipboardSync {
         self.local = Some(Read { reply, deadline });
     }
 
-    pub fn paste(&mut self, input: &mut Input) {
+    pub(super) fn paste(&mut self, input: &mut Input) {
         self.refresh();
         if let Some(read) = &mut self.local
             && read.deadline.is_none()
@@ -106,7 +107,7 @@ impl ClipboardSync {
         }
     }
 
-    pub fn receive(&mut self, text: String, input: &mut Input) {
+    pub(super) fn receive(&mut self, text: String, input: &mut Input) {
         self.local = None;
         input.resume(None);
         let text = Arc::new(text);
@@ -118,7 +119,7 @@ impl ClipboardSync {
         let _ = self.wake.try_send(());
     }
 
-    pub fn flush(&mut self, input: &mut Input) -> Option<Instant> {
+    pub(super) fn flush(&mut self, input: &mut Input) -> Option<Instant> {
         let read = self.local.as_mut()?;
         let result = read.reply.try_recv();
         let timed_out = read.deadline.is_some_and(|t| Instant::now() >= t);

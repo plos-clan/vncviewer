@@ -2,7 +2,7 @@ use std::sync::Arc;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use xkeysym::Keysym;
 
-use super::{RfbResult, VncError};
+use super::{RfbResult, VncError::ResourceLimit};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Pointer {
@@ -69,9 +69,9 @@ pub(super) enum InputEvent {
 }
 
 impl InputEvent {
-    pub async fn write(self, writer: &mut (impl AsyncWrite + Unpin)) -> RfbResult<()> {
+    pub(super) async fn write<W: AsyncWrite + Unpin>(self, out: &mut W) -> RfbResult<()> {
         match self {
-            Self::Key(stroke) => writer.write_all(stroke.encode(&mut [0; 16])).await?,
+            Self::Key(stroke) => out.write_all(stroke.encode(&mut [0; 16])).await?,
             Self::Motion {
                 point,
                 serial: Some(id),
@@ -81,23 +81,21 @@ impl InputEvent {
                 packet[1..9].copy_from_slice(&id.to_be_bytes());
                 packet[9..11].copy_from_slice(&point.x.to_be_bytes());
                 packet[11..].copy_from_slice(&point.y.to_be_bytes());
-                writer.write_all(&packet).await?;
+                out.write_all(&packet).await?;
             }
             Self::Motion {
                 point,
                 serial: None,
             }
             | Self::Buttons(point) => {
-                writer.write_all(&point.packet()[..6]).await?;
+                out.write_all(&point.packet()[..6]).await?;
             }
             Self::Clipboard(text) => {
                 let mut header = [6, 0, 0, 0, 0, 0, 0, 0];
-                let Ok(length) = u32::try_from(text.len()) else {
-                    return Err(VncError::ResourceLimit);
-                };
+                let length = u32::try_from(text.len()).map_err(|_| ResourceLimit)?;
                 header[4..].copy_from_slice(&length.to_be_bytes());
-                writer.write_all(&header).await?;
-                writer.write_all(text.as_bytes()).await?;
+                out.write_all(&header).await?;
+                out.write_all(text.as_bytes()).await?;
             }
         }
         Ok(())

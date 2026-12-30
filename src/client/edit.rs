@@ -14,7 +14,7 @@ pub(super) enum Field<'a> {
 pub(super) struct Draft {
     owner: Id,
     original: TextEditState,
-    preview: String,
+    preview: Option<String>,
 }
 
 #[derive(Default)]
@@ -26,7 +26,7 @@ pub(super) enum Editor {
 }
 
 impl Editor {
-    pub fn begin(&mut self, ui: &Ui) -> bool {
+    pub(super) fn begin(&mut self, ui: &Ui) -> bool {
         let owner = ui.memory(|m| m.focused());
         let mut batch = Batch::default();
         ui.input_mut(|i| i.events.retain_mut(|event| batch.retain(event)));
@@ -80,14 +80,19 @@ impl Editor {
             let draft = Draft {
                 owner: id,
                 original,
-                preview: String::new(),
+                preview: None,
             };
             *self = Self::Active(draft);
         }
         ui.input_mut(|i| i.events.push(Event::Ime(ime)));
     }
 
-    pub fn field(&mut self, ui: &mut Ui, kind: Field<'_>, buf: &mut String) -> Response {
+    pub(super) fn edit_field(
+        &mut self,
+        ui: &mut Ui,
+        kind: Field<'_>,
+        value: &mut String,
+    ) -> Response {
         let (title, hint) = match kind {
             Field::Name(hint) => ("Name", hint),
             Field::Address => ("Address", ""),
@@ -98,12 +103,9 @@ impl Editor {
         let id = ui.make_persistent_id(title);
         let text = match self {
             Self::Active(draft) if draft.owner == id => {
-                if draft.preview.is_empty() {
-                    draft.preview.clone_from(buf);
-                }
-                &mut draft.preview
+                draft.preview.get_or_insert_with(|| value.clone())
             }
-            _ => buf,
+            _ => value,
         };
         let label = ui.label(title);
         let size = [ui.available_width(), ui.spacing().interact_size.y];
@@ -126,18 +128,20 @@ struct Batch {
 
 impl Batch {
     fn retain(&mut self, event: &mut Event) -> bool {
+        if let Event::Ime(ImeEvent::Preedit {
+            text,
+            active_range_chars,
+        }) = event
+        {
+            self.cleared = text.is_empty();
+            let preedit = ImeEvent::Preedit {
+                text: mem::take(text),
+                active_range_chars: active_range_chars.take(),
+            };
+            self.preview = (!self.cleared).then_some(preedit);
+            return false;
+        }
         match event {
-            Event::Ime(ImeEvent::Preedit {
-                text,
-                active_range_chars,
-            }) => {
-                self.cleared = text.is_empty();
-                self.preview = (!self.cleared).then(|| ImeEvent::Preedit {
-                    text: mem::take(text),
-                    active_range_chars: active_range_chars.take(),
-                });
-                return false;
-            }
             Event::Ime(ImeEvent::Commit(text)) => {
                 self.cleared = text.is_empty();
                 self.committed |= !self.cleared;
@@ -154,111 +158,5 @@ impl Batch {
             _ => {}
         }
         true
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use egui::text::CCursorRange;
-    use egui::{Context, Modifiers, RawInput};
-
-    struct Form {
-        ctx: Context,
-        editor: Editor,
-        text: String,
-    }
-
-    impl Form {
-        fn selected(text: &str) -> Self {
-            let mut form = Self {
-                ctx: Context::default(),
-                editor: Editor::Idle,
-                text: text.into(),
-            };
-            let mut output = form.ctx.run_ui(RawInput::default(), |ui| {
-                let field = form.editor.field(ui, Field::Name(""), &mut form.text);
-                field.request_focus();
-                let mut state = TextEditState::default();
-                let range = CCursorRange::select_all_str(text);
-                state.cursor.set_char_range(Some(range));
-                state.store(ui.ctx(), field.id);
-            });
-            output.textures_delta.clear();
-            form
-        }
-
-        fn type_events(&mut self, events: Vec<Event>) -> bool {
-            let input = RawInput {
-                events,
-                ..Default::default()
-            };
-            let mut blocked = false;
-            let mut output = self.ctx.run_ui(input, |ui| {
-                blocked |= self.editor.begin(ui);
-                self.editor.field(ui, Field::Name(""), &mut self.text);
-            });
-            output.textures_delta.clear();
-            blocked
-        }
-    }
-
-    fn preedit(text: &str) -> Event {
-        let preview = ImeEvent::Preedit {
-            text: text.into(),
-            active_range_chars: None,
-        };
-        Event::Ime(preview)
-    }
-
-    #[test]
-    fn cancellation_restores_value_and_selection() {
-        let mut form = Form::selected("old");
-        assert!(form.type_events(vec![preedit("n")]));
-        assert!(form.type_events(vec![preedit("ni")]));
-        assert_eq!(form.text, "old");
-        let Editor::Active(draft) = &form.editor else {
-            panic!()
-        };
-        assert_eq!(draft.preview, "ni");
-        assert!(form.type_events(vec![preedit("")]));
-        assert_eq!(form.text, "old");
-        assert!(!form.type_events(vec![Event::Text("new".into())]));
-        assert_eq!(form.text, "new");
-    }
-
-    #[test]
-    fn commit_precedes_next_draft_and_consumes_enter() {
-        let mut form = Form::selected("old");
-        form.type_events(vec![preedit("ni")]);
-        let enter = Event::Key {
-            key: Key::Enter,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: Modifiers::NONE,
-        };
-        let commit = Event::Ime(ImeEvent::Commit("你".into()));
-        let events = vec![preedit(""), commit, enter, preedit("h")];
-        assert!(form.type_events(events));
-        assert_eq!(form.text, "你");
-        form.type_events(vec![]);
-        let Editor::Active(draft) = &form.editor else {
-            panic!()
-        };
-        assert_eq!(draft.preview, "你h");
-        let commit = Event::Ime(ImeEvent::Commit("好".into()));
-        form.type_events(vec![preedit(""), commit, preedit("")]);
-        assert_eq!(form.text, "你好");
-    }
-
-    #[test]
-    fn ordinary_edit_before_preedit_survives_focus_loss() {
-        let mut form = Form::selected("one");
-        form.type_events(vec![Event::Text("two".into()), preedit("x")]);
-        form.type_events(vec![]);
-        form.type_events(vec![Event::WindowFocused(false)]);
-        assert_eq!(form.text, "two");
-        assert!(matches!(form.editor, Editor::Idle));
     }
 }

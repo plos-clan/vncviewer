@@ -1,5 +1,6 @@
 use smallvec::SmallVec;
 use winit::event::KeyEvent;
+use winit::keyboard::ModifiersState;
 use winit::keyboard::{Key, KeyCode, KeyLocation, NamedKey, NativeKey::Xkb, PhysicalKey};
 use xkeysym::Keysym;
 
@@ -8,11 +9,11 @@ use crate::rfb::{Input, KeyStroke};
 #[derive(Default)]
 pub(super) struct Keys {
     held: SmallVec<[(PhysicalKey, Keysym); 4]>,
-    pub physical: bool,
+    pub(super) physical: bool,
 }
 
 impl Keys {
-    pub fn pastes(&self, event: &KeyEvent) -> bool {
+    pub(super) fn pastes(&self, event: &KeyEvent) -> bool {
         if !event.state.is_pressed() || event.repeat {
             return false;
         }
@@ -33,20 +34,16 @@ impl Keys {
     pub(super) fn handle(&mut self, event: &KeyEvent, input: &mut Input) {
         let key = event.physical_key;
         let index = self.held.iter().position(|&(code, _)| code == key);
-        if !event.state.is_pressed() {
-            let Some(index) = index else { return };
-            let (_, symbol) = self.held.remove(index);
-            self.release(symbol, input);
-            return;
-        }
         if let Some(index) = index {
             let symbol = self.held[index].1;
-            if !self.physical && !symbol.is_modifier_key() {
+            if !event.state.is_pressed() {
+                self.release(index, input);
+            } else if !self.physical && !symbol.is_modifier_key() {
                 input.key(KeyStroke::Repeat(symbol));
             }
             return;
         }
-        if event.repeat {
+        if !event.state.is_pressed() || event.repeat {
             return;
         }
         let Some(symbol) = Self::symbol(event) else {
@@ -65,7 +62,8 @@ impl Keys {
         input.key(stroke);
     }
 
-    fn release(&self, symbol: Keysym, input: &mut Input) {
+    fn release(&mut self, index: usize, input: &mut Input) {
+        let (_, symbol) = self.held.remove(index);
         if self.held.iter().any(|&(_, held)| held == symbol) {
             return;
         }
@@ -77,8 +75,23 @@ impl Keys {
     }
 
     pub(super) fn release_all(&mut self, input: &mut Input) {
-        while let Some((_, symbol)) = self.held.pop() {
-            self.release(symbol, input);
+        for index in (0..self.held.len()).rev() {
+            self.release(index, input);
+        }
+    }
+
+    pub(super) fn reconcile(&mut self, state: ModifiersState, input: &mut Input) {
+        for index in (0..self.held.len()).rev() {
+            let active = match self.held[index].1 {
+                Keysym::Control_L | Keysym::Control_R => state.control_key(),
+                Keysym::Shift_L | Keysym::Shift_R => state.shift_key(),
+                Keysym::Alt_L | Keysym::Alt_R => state.alt_key(),
+                Keysym::Super_L | Keysym::Super_R => state.super_key(),
+                _ => continue,
+            };
+            if !active {
+                self.release(index, input);
+            }
         }
     }
 

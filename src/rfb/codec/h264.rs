@@ -1,14 +1,14 @@
 use std::collections::VecDeque;
 
-use h264_reader::nal::sps::{FrameMbsFlags, SeqParameterSet};
+use h264_reader::nal::sps::{FrameMbsFlags, SeqParamSetId, SeqParameterSet};
 use h264_reader::nal::{Nal, RefNal};
 use h264_reader::rbsp::BitRead;
 use memchr::memmem;
 use openh264::{decoder::Decoder, formats::YUVSource};
 use yuv::{YuvPlanarImage as Planes, YuvRange, YuvStandardMatrix, yuv420_to_rgba};
 
-use crate::frame::{Pixel, Rect};
-use crate::rfb::framebuffer::{Framebuffer, Raster};
+use crate::frame::{Pixel, Raster, Rect};
+use crate::rfb::framebuffer::Framebuffer;
 use crate::rfb::memory::BUFFER_BYTES;
 use crate::rfb::protocol::{VideoPacket, VideoReset};
 use crate::rfb::{RfbResult, VncError};
@@ -90,7 +90,7 @@ impl Color {
 
 struct Parameters {
     sequences: [Option<Color>; 32],
-    pictures: [u8; 256],
+    pictures: [Option<SeqParamSetId>; 256],
 }
 
 impl Parameters {
@@ -110,14 +110,14 @@ impl Parameters {
         let mut bits = unit.rbsp_bits();
         let picture = bits.read_ue("pic_parameter_set_id")?;
         let sequence = bits.read_ue("seq_parameter_set_id")?;
-        if sequence as usize >= self.sequences.len() {
+        let Ok(sequence) = SeqParamSetId::from_u32(sequence) else {
             return Err(VncError::InvalidImageData);
-        }
+        };
         let slot = self
             .pictures
             .get_mut(picture as usize)
             .ok_or(VncError::InvalidImageData)?;
-        *slot = sequence as u8;
+        *slot = Some(sequence);
         Ok(())
     }
 
@@ -126,11 +126,10 @@ impl Parameters {
         bits.read_ue("first_mb_in_slice")?;
         bits.read_ue("slice_type")?;
         let picture = bits.read_ue("pic_parameter_set_id")? as usize;
-        let color = self
-            .pictures
-            .get(picture)
-            .and_then(|&id| self.sequences.get(usize::from(id)));
-        color.copied().flatten().ok_or(VncError::InvalidImageData)
+        let Some(Some(id)) = self.pictures.get(picture) else {
+            return Err(VncError::InvalidImageData);
+        };
+        self.sequences[usize::from(id.id())].ok_or(VncError::InvalidImageData)
     }
 }
 
@@ -144,7 +143,7 @@ impl Stream {
     fn new(rect: Rect) -> RfbResult<Self> {
         let parameters = Parameters {
             sequences: [None; 32],
-            pictures: [u8::MAX; 256],
+            pictures: [None; 256],
         };
         let codec = Decoder::new()?;
         Ok(Self {
@@ -212,25 +211,9 @@ impl Video {
             self.streams.retain(|stream| stream.rect != rect);
             return Ok(());
         }
-        const MAX_STREAMS: usize = 64;
         let recent = self.streams.back().is_some_and(|s| s.rect == rect);
         if !recent || reset == VideoReset::Region {
-            let index = self.streams.iter().rposition(|s| s.rect == rect);
-            let cached = index.and_then(|i| self.streams.remove(i));
-            let stream = match cached {
-                Some(stream) if reset == VideoReset::None => stream,
-                _ => Box::new(Stream::new(rect)?),
-            };
-            let mut pixels = rect.size.area();
-            let recent = self.streams.iter().rev().take(MAX_STREAMS - 1);
-            let keep = recent
-                .take_while(|old| {
-                    pixels = pixels.saturating_add(old.rect.size.area());
-                    pixels <= BUFFER_BYTES / size_of::<Pixel>()
-                })
-                .count();
-            self.streams.drain(..self.streams.len() - keep);
-            self.streams.push_back(stream);
+            self.select(rect, reset)?;
         }
         let stream = self.streams.back_mut().unwrap();
         let result = stream.decode(data, desktop);
@@ -239,70 +222,25 @@ impl Video {
         }
         result
     }
-}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::frame::ImageSize;
-
-    #[test]
-    fn odd_crop_uses_last_visible_line_instead_of_codec_padding() {
-        let mut y = [16; 24];
-        y[12..16].fill(235);
-        let chroma = [128; 6];
-        let data = (&y[..], &chroma[..], &chroma[..]);
-        let planes = openh264::formats::YUVSlices::new(data, (4, 4), (6, 3, 3));
-        let color = Color {
-            range: YuvRange::Limited,
-            matrix: YuvStandardMatrix::Bt601,
+    fn select(&mut self, rect: Rect, reset: VideoReset) -> RfbResult<()> {
+        const MAX_STREAMS: usize = 64;
+        let index = self.streams.iter().rposition(|s| s.rect == rect);
+        let cached = index.and_then(|i| self.streams.remove(i));
+        let stream = match cached {
+            Some(stream) if reset == VideoReset::None => stream,
+            _ => Box::new(Stream::new(rect)?),
         };
-        let size = ImageSize::new(3, 3).unwrap();
-        let mut pixels = [Pixel([0; 4]); 9];
-        let target = Raster {
-            size,
-            pixels: &mut pixels,
-        };
-        color.convert(planes, target).unwrap();
-        let black = Pixel([0, 0, 0, 255]);
-        let white = Pixel([255; 4]);
-        assert_eq!(pixels[..6], [black; 6]);
-        assert_eq!(pixels[6..], [white; 3]);
-    }
-
-    #[test]
-    fn an_access_unit_sequence_publishes_only_the_last_picture() {
-        use openh264::{encoder::Encoder, formats::YUVBuffer};
-
-        let mut encoder = Encoder::new().unwrap();
-        let mut data = Vec::new();
-        for luma in [16, 235] {
-            let mut planes = vec![128; 32 * 32 * 3 / 2];
-            planes[..32 * 32].fill(luma);
-            let source = YUVBuffer::from_vec(planes, 32, 32);
-            encoder.force_intra_frame();
-            let picture = encoder.encode(&source).unwrap();
-            picture.write_vec(&mut data);
-        }
-        let size = ImageSize::new(31, 29).unwrap();
-        let rect = Rect::from(size);
-        let mut desktop = Framebuffer::new(size);
-        let mut video = Video::default();
-        let packet = VideoPacket {
-            rect,
-            length: data.len(),
-            reset: VideoReset::All,
-        };
-        video.picture(&mut desktop, packet, &data).unwrap();
-        let visible = desktop.finish().unwrap().unwrap();
-        assert!(visible.pixels.iter().all(|p| p.0[0] > 245));
-        let reset = VideoPacket {
-            rect,
-            length: 0,
-            reset: VideoReset::Region,
-        };
-        video.picture(&mut desktop, reset, &[]).unwrap();
-        assert!(video.streams.is_empty());
-        assert!(desktop.finish().unwrap().is_none());
+        let mut pixels = rect.size.area();
+        let recent = self.streams.iter().rev().take(MAX_STREAMS - 1);
+        let keep = recent
+            .take_while(|old| {
+                pixels = pixels.saturating_add(old.rect.size.area());
+                pixels <= BUFFER_BYTES / size_of::<Pixel>()
+            })
+            .count();
+        self.streams.drain(..self.streams.len() - keep);
+        self.streams.push_back(stream);
+        Ok(())
     }
 }

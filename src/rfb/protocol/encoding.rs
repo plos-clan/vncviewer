@@ -1,6 +1,7 @@
 use super::image_size;
 use crate::frame::{ImageSize, Rect};
 use crate::rfb::{RfbResult, VncError};
+use bytes::Buf;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 pub(super) const COPY_RECT: i32 = 1;
@@ -19,25 +20,25 @@ pub(super) const TIGHT_ZSTD: i32 = 26;
 pub(super) const ZSTD_RLE: i32 = 28;
 
 #[derive(Clone, Copy)]
-pub(crate) enum Compression {
+pub(in crate::rfb) enum Compression {
     Zlib,
     Zstd,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum VideoReset {
+pub(in crate::rfb) enum VideoReset {
     None,
     Region,
     All,
 }
 
-pub(crate) struct VideoPacket {
-    pub rect: Rect,
-    pub length: usize,
-    pub reset: VideoReset,
+pub(in crate::rfb) struct VideoPacket {
+    pub(in crate::rfb) rect: Rect,
+    pub(in crate::rfb) length: usize,
+    pub(in crate::rfb) reset: VideoReset,
 }
 
-pub(crate) enum Image {
+pub(in crate::rfb) enum Image {
     ResetVideo,
     Planar(Rect),
     Raw(Rect),
@@ -47,14 +48,41 @@ pub(crate) enum Image {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct Page {
-    pub generation: u32,
-    pub part: u32,
-    pub last: bool,
-    pub revisable: bool,
+pub(in crate::rfb) struct Page {
+    pub(in crate::rfb) generation: u32,
+    pub(in crate::rfb) part: u32,
+    pub(in crate::rfb) last: bool,
+    pub(in crate::rfb) revisable: bool,
 }
 
-pub(crate) enum Rectangle {
+impl Page {
+    async fn read(input: &mut (impl AsyncRead + Unpin)) -> RfbResult<Self> {
+        let mut fields = [0; 9];
+        input.read_exact(&mut fields).await?;
+        let mut fields = fields.as_slice();
+        let generation = fields.get_u32();
+        let part = fields.get_u32();
+        let flags = fields.get_u8();
+        if flags > 3 {
+            return Err(VncError::InvalidImageData);
+        }
+        Ok(Self {
+            generation,
+            part,
+            last: flags & 1 != 0,
+            revisable: flags & 2 != 0,
+        })
+    }
+
+    pub(in crate::rfb) fn follows(self, previous: Self) -> bool {
+        !previous.last
+            && self.generation == previous.generation
+            && self.revisable == previous.revisable
+            && previous.part.checked_add(1) == Some(self.part)
+    }
+}
+
+pub(in crate::rfb) enum Rectangle {
     Page(Page),
     Overlay { rect: Rect, generation: u32 },
     Image(Image),
@@ -69,17 +97,23 @@ impl Rectangle {
         input: &mut (impl AsyncRead + Unpin),
         screen: ImageSize,
     ) -> RfbResult<Self> {
-        let mut fields = [[0; 2]; 4];
-        input.read_exact(fields.as_flattened_mut()).await?;
-        let [x, y, width, height] = fields.map(u16::from_be_bytes);
-        let encoding = input.read_i32().await?;
+        let mut header = [0; 12];
+        input.read_exact(&mut header).await?;
+        let mut fields = header.as_slice();
+        let origin = [fields.get_u16(), fields.get_u16()];
+        let width = fields.get_u16();
+        let height = fields.get_u16();
+        let encoding = fields.get_i32();
         let region = || {
             let size = image_size(width, height)?;
-            Rect::within([x, y], size, screen).ok_or(VncError::InvalidImageData)
+            screen
+                .region(origin, size)
+                .ok_or(VncError::InvalidImageData)
         };
         if encoding == H264 {
-            let length = input.read_u32().await? as usize;
-            let reset = match input.read_u32().await? & 3 {
+            let info = input.read_u64().await?;
+            let length = (info >> 32) as usize;
+            let reset = match info & 3 {
                 0 => VideoReset::None,
                 1 => VideoReset::Region,
                 _ => VideoReset::All,
@@ -98,22 +132,10 @@ impl Rectangle {
             };
             return Ok(Self::Image(Image::Video(packet)));
         }
+        if encoding == PAGE && header[..8] == [0; 8] {
+            return Page::read(input).await.map(Self::Page);
+        }
         let image = match encoding {
-            PAGE if fields == [[0; 2]; 4] => {
-                let generation = input.read_u32().await?;
-                let part = input.read_u32().await?;
-                let flags = input.read_u8().await?;
-                if flags > 3 {
-                    return Err(VncError::InvalidImageData);
-                }
-                let page = Page {
-                    generation,
-                    part,
-                    last: flags & 1 != 0,
-                    revisable: flags & 2 != 0,
-                };
-                return Ok(Self::Page(page));
-            }
             PAGE => {
                 let rect = region()?;
                 let generation = input.read_u32().await?;
@@ -123,10 +145,10 @@ impl Rectangle {
             DESKTOP_SIZE => return image_size(width, height).map(Self::DesktopSize),
             COPY_RECT => {
                 let target = region()?;
-                let origin = [input.read_u16().await?, input.read_u16().await?];
-                let Some(source) = Rect::within(origin, target.size, screen) else {
-                    return Err(VncError::InvalidImageData);
-                };
+                let position = input.read_u32().await?;
+                let origin = [(position >> 16) as u16, position as u16];
+                let source = screen.region(origin, target.size);
+                let source = source.ok_or(VncError::InvalidImageData)?;
                 return Ok(Self::Copy { source, target });
             }
             PLANAR => Image::Planar(region()?),

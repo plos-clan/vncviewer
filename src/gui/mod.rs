@@ -4,7 +4,7 @@ mod mesh;
 use std::time::Instant;
 
 use egui::{Context, Event, Pos2, Rect, TexturesDelta, Vec2};
-use winit::event::{DeviceId, Ime, WindowEvent};
+use winit::event::{Ime, WindowEvent};
 
 use crate::render::Overlay;
 use crate::window::{Wake, Window};
@@ -26,7 +26,7 @@ impl Gui {
         ctx
     }
 
-    pub fn new(window: &Window, seed: Option<(Context, TexturesDelta)>) -> Self {
+    pub(crate) fn new(window: &Window, seed: Option<(Context, TexturesDelta)>) -> Self {
         let fresh = || (Self::context(), TexturesDelta::default());
         let (ctx, mut fonts) = seed.unwrap_or_else(fresh);
         let proxy = window.proxy.clone();
@@ -57,11 +57,11 @@ impl Gui {
         }
     }
 
-    pub fn anchor(&mut self, window: &Window) -> Pos2 {
+    pub(crate) fn anchor(&mut self, window: &Window) -> Pos2 {
         let scale = window.native.scale_factor();
-        if let Some(position) = window.pointer {
+        if let Some((device_id, position)) = window.pointer {
             let motion = WindowEvent::CursorMoved {
-                device_id: DeviceId::dummy(),
+                device_id,
                 position,
             };
             self.input(window, &motion);
@@ -91,7 +91,7 @@ impl Gui {
         }
     }
 
-    pub fn run<R>(
+    pub(crate) fn run<R>(
         &mut self,
         window: &Window,
         mut draw: impl FnMut(&mut egui::Ui) -> R,

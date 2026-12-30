@@ -6,14 +6,14 @@ use zune_jpeg::JpegDecoder;
 use super::Scratch;
 use super::color::Packing;
 use super::stream::Inflater;
-use crate::frame::{Pixel, Rect};
-use crate::rfb::framebuffer::{Framebuffer, Raster};
+use crate::frame::{Pixel, Raster, Rect};
+use crate::rfb::framebuffer::Framebuffer;
 use crate::rfb::memory::PayloadRead;
 use crate::rfb::{RfbResult, VncError};
 
 pub(super) struct Decoder<'a> {
-    pub streams: &'a mut [Inflater; 4],
-    pub scratch: &'a mut Scratch,
+    pub(super) streams: &'a mut [Inflater; 4],
+    pub(super) scratch: &'a mut Scratch,
 }
 
 impl Decoder<'_> {

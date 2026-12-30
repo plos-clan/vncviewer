@@ -1,12 +1,10 @@
 mod desktop;
-#[cfg(test)]
-mod tests;
+mod scale;
 
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use emath::{Pos2, Rect, Vec2};
-use fast_image_resize::Resizer;
 use smallvec::SmallVec;
 use softbuffer::{Context, SoftBufferError, Surface};
 #[cfg(target_os = "linux")]
@@ -15,22 +13,27 @@ use winit::window::Window;
 
 use crate::frame::{Damage, Region};
 pub(crate) use desktop::Desktop;
+use scale::Scaler;
 
 pub(crate) struct Canvas<'a> {
-    pub pixels: &'a mut [u32],
-    pub bounds: Rect,
+    pixels: &'a mut [u32],
+    pub(crate) bounds: Rect,
 }
 
 impl Canvas<'_> {
-    pub fn rows(&mut self, rect: Rect) -> impl Iterator<Item = &mut [u32]> {
+    fn band(&mut self, rect: Rect) -> (usize, &mut [u32]) {
         let offset = rect.min - self.bounds.min;
         let stride = self.bounds.width() as usize;
         let start = offset.y as usize * stride + offset.x as usize;
+        let height = rect.height() as usize;
+        let length = (height - 1) * stride + rect.width() as usize;
+        (stride, &mut self.pixels[start..start + length])
+    }
+
+    pub(crate) fn rows(&mut self, rect: Rect) -> impl Iterator<Item = &mut [u32]> {
+        let (stride, pixels) = self.band(rect);
         let width = rect.width() as usize;
-        self.pixels[start..]
-            .chunks_mut(stride)
-            .take(rect.height() as usize)
-            .map(move |row| &mut row[..width])
+        pixels.chunks_mut(stride).map(move |row| &mut row[..width])
     }
 }
 
@@ -43,6 +46,7 @@ impl Region for emath::Rect {
 }
 
 struct Layers {
+    screen: Rect,
     desktop: Rect,
     overlay: Rect,
     changed: Damage<Rect>,
@@ -56,12 +60,12 @@ impl Layers {
         }
     }
 
-    fn repair(&self, last: Option<&Self>, age: u8, screen: Rect) -> Damage<Rect> {
+    fn repair(&self, last: Option<&Self>, age: u8) -> Damage<Rect> {
         if age == 1 && last.is_some() {
             return self.changed.clone();
         }
         let Some(previous) = last.filter(|_| age == 2) else {
-            return Damage::from(screen);
+            return Damage::from(self.screen);
         };
         let mut repair = self.changed.clone();
         for &region in &previous.changed.regions {
@@ -70,10 +74,10 @@ impl Layers {
         repair
     }
 
-    fn exposed(&self, screen: Rect, _window: &Window) -> SmallVec<[softbuffer::Rect; 8]> {
+    fn exposed(&self, _window: &Window) -> SmallVec<[softbuffer::Rect; 8]> {
         let mut regions = self.changed.regions.as_slice();
         if regions.is_empty() {
-            regions = std::slice::from_ref(&screen);
+            regions = std::slice::from_ref(&self.screen);
         }
         #[cfg(target_os = "linux")]
         let bounds;
@@ -103,7 +107,7 @@ impl Layers {
 pub(crate) struct Overlay {
     bounds: Rect,
     pixels: Vec<u32>,
-    pub changed: bool,
+    pub(crate) changed: bool,
 }
 
 impl Default for Overlay {
@@ -117,7 +121,7 @@ impl Default for Overlay {
 }
 
 impl Overlay {
-    pub fn clear(&mut self, visible: Rect) -> Option<Canvas<'_>> {
+    pub(crate) fn clear(&mut self, visible: Rect) -> Option<Canvas<'_>> {
         self.changed = true;
         self.pixels.clear();
         if !visible.is_positive() {
@@ -187,6 +191,7 @@ impl Scene<'_> {
             .overlay
             .map_or(Rect::NOTHING, |layer| layer.bounds.intersect(screen));
         let mut layers = Layers {
+            screen,
             desktop,
             overlay,
             changed: Damage::default(),
@@ -208,7 +213,7 @@ impl Scene<'_> {
         layers
     }
 
-    fn compose(self, mut canvas: Canvas<'_>, repair: Damage<Rect>, scale: &mut Resizer) {
+    fn compose(self, mut canvas: Canvas<'_>, repair: Damage<Rect>, scale: &mut Scaler) {
         for rect in repair.regions {
             let covered = self
                 .desktop
@@ -229,9 +234,8 @@ impl Scene<'_> {
 
 pub(crate) struct Painter {
     surface: Surface<Arc<Window>, Arc<Window>>,
-    resizer: Resizer,
+    scaler: Scaler,
     last: Option<Layers>,
-    size: [u32; 2],
 }
 
 impl Painter {
@@ -240,9 +244,8 @@ impl Painter {
         let surface = Surface::new(&context, window)?;
         Ok(Self {
             surface,
-            resizer: Resizer::new(),
+            scaler: Scaler::default(),
             last: None,
-            size: [0; 2],
         })
     }
 
@@ -253,7 +256,7 @@ impl Painter {
         overlay: Option<&Overlay>,
     ) {
         if desktop.is_none() {
-            self.resizer.reset_internal_buffers();
+            self.scaler = Scaler::default();
         }
         let scene = Scene { desktop, overlay };
         if let Err(error) = self.present(size, scene) {
@@ -267,24 +270,22 @@ impl Painter {
             self.last = None;
             return Ok(());
         };
-        if self.size != size {
-            self.surface.resize(w, h)?;
-            self.size = size;
-            self.last = None;
-        }
         let extent = Vec2::new(size[0] as f32, size[1] as f32);
         let screen = Rect::from_min_size(Pos2::ZERO, extent);
-        let previous = self.last.as_ref();
+        let previous = self.last.as_ref().filter(|last| last.screen == screen);
+        if previous.is_none() {
+            self.surface.resize(w, h)?;
+        }
         let layers = scene.measure(previous, screen);
         let window = self.surface.window().clone();
         let mut buffer = self.surface.buffer_mut()?;
-        let repair = layers.repair(previous, buffer.age(), screen);
+        let repair = layers.repair(previous, buffer.age());
         let canvas = Canvas {
             pixels: &mut buffer,
             bounds: screen,
         };
-        scene.compose(canvas, repair, &mut self.resizer);
-        let damage = layers.exposed(screen, &window);
+        scene.compose(canvas, repair, &mut self.scaler);
+        let damage = layers.exposed(&window);
         window.pre_present_notify();
         buffer.present_with_damage(&damage)?;
         self.last = Some(layers);

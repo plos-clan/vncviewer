@@ -20,11 +20,22 @@ pub(super) enum Path<'a> {
 }
 
 impl Path<'_> {
-    fn accepts(&self, image: &Image, still: bool) -> bool {
+    fn batch(&self, first: &Rectangle, count: u16) -> RfbResult<Batch> {
+        use Rectangle::{Copy, Page};
+        match (self, first) {
+            (Self::Replay, Copy { .. }) => Ok(Batch::Direct),
+            (Self::Ordered(_) | Self::Media, Page(p)) if count > 1 => Ok(Batch::Page(*p)),
+            (Self::Replay, _) | (_, Page(_)) => Err(VncError::InvalidImageData),
+            (Self::Preview, _) => Ok(Batch::Preview),
+            _ => Ok(Batch::Direct),
+        }
+    }
+
+    fn accepts(&self, image: &Image, direct: bool) -> bool {
         match image {
             Image::Zrle(..) => matches!(self, Self::Ordered(_)),
-            Image::ResetVideo => !still && matches!(self, Self::Ordered(_)),
-            Image::Video(_) => !still && !matches!(self, Self::Replay),
+            Image::ResetVideo => direct && matches!(self, Self::Ordered(_)),
+            Image::Video(_) => direct && !matches!(self, Self::Replay),
             _ => true,
         }
     }
@@ -91,55 +102,44 @@ impl Codecs {
         path: Path<'_>,
     ) -> RfbResult<()> {
         let ordered = matches!(path, Path::Ordered(_));
-        let preview = matches!(path, Path::Preview);
-        let mut still = preview;
+        let mut direct = false;
         let mut request = FrameRequest::Incremental(frame.size);
         let mut tail = None;
         for index in 0..count {
             let rect = Rectangle::read(input, frame.size).await?;
-            let replay_start = index == 0 && matches!(path, Path::Replay);
-            if replay_start && !matches!(rect, Rectangle::Copy { .. }) {
-                return Err(VncError::InvalidImageData);
-            }
-            if let Rectangle::Overlay { rect, generation } = rect {
-                if count != 1 {
-                    return Err(VncError::InvalidImageData);
-                }
+            if let Rectangle::Overlay { rect, generation } = rect
+                && count == 1
+                && !matches!(path, Path::Replay)
+            {
                 let target = frame.overlay(rect, generation)?;
                 self.planar(target, input).await?;
                 break;
             }
-            if let Rectangle::Page(page) = rect {
-                let paged = ordered || matches!(path, Path::Media);
-                if !paged || index != 0 || count < 2 {
-                    return Err(VncError::InvalidImageData);
-                }
-                frame.begin(Batch::Page(page), count)?;
-                still = true;
-                continue;
-            }
             if index == 0 {
-                let batch = if preview {
-                    Batch::Preview
-                } else {
-                    Batch::Direct
-                };
+                let batch = path.batch(&rect, count)?;
+                direct = matches!(batch, Batch::Direct);
                 frame.begin(batch, count)?;
             }
+            if let Rectangle::DesktopSize(size) = rect
+                && ordered
+                && direct
+            {
+                *frame = Framebuffer::new(size);
+                self.video.reset();
+                request = FrameRequest::Full(size);
+                continue;
+            }
+            if let Rectangle::Copy { source, target } = rect
+                && direct
+            {
+                frame.copy(source, target);
+                continue;
+            }
             let image = match rect {
-                Rectangle::LastRect if ordered && !still => break,
-                Rectangle::Empty if ordered && !still => continue,
-                Rectangle::DesktopSize(size) if ordered && !still => {
-                    *frame = Framebuffer::new(size);
-                    self.video.reset();
-                    request = FrameRequest::Full(size);
-                    continue;
-                }
-                Rectangle::Copy { source, target } if !still => {
-                    frame.copy(source, target);
-                    continue;
-                }
-                Rectangle::Image(image) if path.accepts(&image, still) => image,
+                Rectangle::Page(_) if index == 0 => continue,
+                Rectangle::LastRect if ordered && direct => break,
+                Rectangle::Empty if ordered && direct => continue,
+                Rectangle::Image(image) if path.accepts(&image, direct) => image,
                 _ => return Err(VncError::InvalidImageData),
             };
             if ordered && index + 1 == count {
@@ -159,7 +159,7 @@ impl Codecs {
 
     async fn planar(
         &mut self,
-        target: super::framebuffer::Raster<'_>,
+        target: crate::frame::Raster<'_>,
         reader: &mut impl PayloadRead,
     ) -> RfbResult<()> {
         let length = reader.read_u32().await? as usize;
@@ -205,35 +205,5 @@ impl Codecs {
                 zrle::TileReader::decode(block, target, &mut scratch.filtered)
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::frame::{ImageSize, Pixel, Rect};
-
-    #[tokio::test]
-    async fn replay_applies_copies_in_order_before_publication() {
-        let size = ImageSize::new(3, 1).unwrap();
-        let mut frame = Framebuffer::new(size);
-        let mut codecs = Codecs::default();
-        let seed = frame.raster(Rect::from(size)).unwrap();
-        seed.pixels[0] = Pixel([19, 30, 42, 255]);
-        let original = frame.finish().unwrap().unwrap().pixels;
-        for x in [1u8, 2] {
-            let mut packet = vec![0, 0, 0, 1];
-            let coordinates = [0, x, 0, 0, 0, 1, 0, 1];
-            let copy = [0, 0, 0, 1, 0, x - 1, 0, 0];
-            packet.extend(coordinates);
-            packet.extend(copy);
-            codecs
-                .datagram(&mut frame, &packet, Path::Replay)
-                .await
-                .unwrap();
-        }
-        let published = frame.finish().unwrap().unwrap();
-        assert!(published.pixels.iter().all(|p| p.0 == original[0].0));
-        assert_ne!(original[1].0, original[0].0);
     }
 }

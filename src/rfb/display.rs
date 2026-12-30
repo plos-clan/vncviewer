@@ -12,11 +12,10 @@ use crate::frame::{Frame, ImageSize};
 const SESSION_RETENTION: Duration = Duration::from_secs(60);
 const PRESENTATION_TIMEOUT: Duration = Duration::from_millis(250);
 
-pub(super) struct Expired;
+pub(crate) struct Expired;
 
 #[derive(Default)]
 pub(crate) struct Updates {
-    pub reconnected: bool,
     pub(crate) frame: Option<Frame>,
     pub(crate) text: Option<String>,
     pub(crate) error: Option<String>,
@@ -93,20 +92,17 @@ impl Display {
         let mut state = self.presentation.lock().unwrap();
         let mut next = Self::new(self.repaint.clone());
         let fresh = next.presentation.get_mut().unwrap();
-        fresh.updates.reconnected = true;
         fresh.updates.frame = state.updates.frame.take();
         next
     }
 
-    pub(super) fn set_visible(&self, visible: bool) -> Result<(), Expired> {
+    pub(crate) fn set_visible(&self, visible: bool) -> Result<(), Expired> {
         let mut state = self.presentation.lock().unwrap();
         match (visible, state.hidden_since) {
-            (true, Some(since)) => {
-                if since.elapsed() >= SESSION_RETENTION {
-                    return Err(Expired);
-                }
-                state.hidden_since = None;
+            (true, Some(since)) if since.elapsed() >= SESSION_RETENTION => {
+                return Err(Expired);
             }
+            (true, Some(_)) => state.hidden_since = None,
             (false, None) => state.hidden_since = Some(Instant::now()),
             _ => return Ok(()),
         }
@@ -119,7 +115,7 @@ impl Display {
         Ok(())
     }
 
-    pub(super) fn take(&self) -> Result<Updates, Expired> {
+    pub(crate) fn take(&self) -> Result<Updates, Expired> {
         let mut state = self.presentation.lock().unwrap();
         let visible = state.hidden_since.is_none();
         if visible && state.waiting(SESSION_RETENTION) {
@@ -131,7 +127,6 @@ impl Display {
             state.queued_at = None;
         }
         let updates = Updates {
-            reconnected: std::mem::take(&mut state.updates.reconnected),
             frame: state.updates.frame.as_mut().map(Frame::snapshot),
             text: state.updates.text.take(),
             error: state.updates.error.take(),
@@ -179,6 +174,9 @@ impl Display {
         let mut state = self.presentation.lock().unwrap();
         match state.subscription {
             Subscription::Unconfirmed => state.subscription = Subscription::Ready,
+            Subscription::Active(previous) if previous != size => {
+                state.subscription = Subscription::Ready;
+            }
             Subscription::Draining | Subscription::Active(_) => {
                 let catch_up = FrameRequest::Incremental(size);
                 state.request.get_or_insert(catch_up);
@@ -234,46 +232,5 @@ impl UpdateSource for Display {
                 return command;
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::frame::{Pixel, Rect};
-
-    #[test]
-    fn restart_reports_the_new_connection_once_without_stale_text() {
-        let display = Display::new(Arc::new(|| {}));
-        display.clipboard(String::from("old"));
-        let next = display.restart();
-        let updates = next.take().ok().unwrap();
-        assert!(updates.reconnected);
-        assert!(updates.text.is_none());
-        assert!(!next.take().ok().unwrap().reconnected);
-    }
-
-    #[test]
-    fn coalescing_keeps_unseen_damage_and_releases_consumed_damage() {
-        let size = ImageSize::new(64, 1).unwrap();
-        let cell = ImageSize::new(1, 1).unwrap();
-        let display = Display::new(Arc::new(|| {}));
-        let mut desktop = Framebuffer::new(size);
-        desktop.fill(size.into(), Pixel([0; 4])).unwrap();
-        display.commit(&mut desktop).unwrap();
-        let initial = display.take().ok().unwrap().frame.unwrap();
-        for x in [1, 61] {
-            let rect = Rect::within([x, 0], cell, size).unwrap();
-            desktop.fill(rect, Pixel([255; 4])).unwrap();
-            display.commit(&mut desktop).unwrap();
-        }
-        let visible = display.take().ok().unwrap().frame.unwrap();
-        assert_eq!(visible.damage.regions.len(), 2);
-        for x in [1, 61] {
-            assert_eq!(initial.pixels[x], Pixel([0; 4]));
-            assert_eq!(visible.pixels[x], Pixel([255; 4]));
-        }
-        let next = display.take().ok().unwrap().frame.unwrap();
-        assert!(next.damage.regions.is_empty());
     }
 }

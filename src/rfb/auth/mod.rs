@@ -24,7 +24,7 @@ enum Security {
 }
 
 pub(super) struct Greeting {
-    pub stream: TcpStream,
+    pub(super) stream: TcpStream,
     version: Version,
     security: Security,
 }
@@ -71,7 +71,7 @@ impl Greeting {
         }
     }
 
-    pub async fn connect(address: &str, port: u16) -> RfbResult<Self> {
+    pub(super) async fn connect(address: &str, port: u16) -> RfbResult<Self> {
         let started = Instant::now();
         let mut stream = Self::dial(address, port).await?;
         let connected = started.elapsed();
@@ -130,34 +130,36 @@ impl Version {
             Self::V3_8 => b"RFB 003.008\n",
         };
         stream.write_all(banner).await?;
-        let method = if self == Self::V3_3 {
+        let mut buffer = [0; u8::MAX as usize];
+        let offered: &[u8] = if self == Self::V3_3 {
             match stream.read_u32().await? {
-                0 => {
-                    let reason = stream.read_text(METADATA_BYTES).await?;
-                    return Err(VncError::General(reason));
-                }
-                1 => NONE,
-                2 => PASSWORD,
+                0 => &[],
+                1 => &[NONE],
+                2 => &[PASSWORD],
                 code => return Err(VncError::SecurityType(code)),
             }
         } else {
-            let count = stream.read_u8().await?;
-            if count == 0 {
-                return Err(VncError::General(stream.read_text(METADATA_BYTES).await?));
-            }
-            let mut buffer = [0; u8::MAX as usize];
-            let offered = &mut buffer[..usize::from(count)];
-            stream.read_exact(offered).await?;
-            let preferred = [NONE, VENCRYPT, PASSWORD];
-            let kind = preferred.into_iter().find(|kind| offered.contains(kind));
-            kind.ok_or_else(|| VncError::General("Unsupported security types".into()))?
+            let count = usize::from(stream.read_u8().await?);
+            let methods = &mut buffer[..count];
+            stream.read_exact(methods).await?;
+            methods
         };
-        match method {
-            NONE => return Ok(Security::None),
-            VENCRYPT => return Ok(Security::VeNCrypt),
-            PASSWORD if self != Self::V3_3 => stream.write_u8(PASSWORD).await?,
-            PASSWORD => {}
-            other => return Err(VncError::SecurityType(other.into())),
+        if offered.is_empty() {
+            let reason = stream.read_text(METADATA_BYTES).await?;
+            return Err(VncError::General(reason));
+        }
+        if offered.contains(&NONE) {
+            return Ok(Security::None);
+        }
+        if offered.contains(&VENCRYPT) {
+            return Ok(Security::VeNCrypt);
+        }
+        if !offered.contains(&PASSWORD) {
+            let reason = "Unsupported security types";
+            return Err(VncError::General(reason.into()));
+        }
+        if self != Self::V3_3 {
+            stream.write_u8(PASSWORD).await?;
         }
         let mut challenge = [0; 16];
         stream.read_exact(&mut challenge).await?;
@@ -167,8 +169,8 @@ impl Version {
 
 #[derive(Default)]
 pub(crate) struct Credentials {
-    pub username: Option<String>,
-    pub password: Option<String>,
+    pub(crate) username: Option<String>,
+    pub(crate) password: Option<String>,
 }
 
 impl Credentials {

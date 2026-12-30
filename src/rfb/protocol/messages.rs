@@ -1,15 +1,15 @@
 use crate::frame::ImageSize;
 use crate::rfb::memory::{TEXT_BYTES, TextRead};
-use crate::rfb::{RfbResult, VncError};
+use crate::rfb::{RfbResult as Result, VncError};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 #[derive(Clone, Copy)]
-pub(crate) enum FrameRequest {
+pub(in crate::rfb) enum FrameRequest {
     Full(ImageSize),
     Incremental(ImageSize),
 }
 
-pub(crate) enum UpdateCommand {
+pub(in crate::rfb) enum UpdateCommand {
     Request(FrameRequest),
     Subscribe(ImageSize),
     Pause,
@@ -44,12 +44,12 @@ impl UpdateCommand {
 }
 
 #[derive(Debug)]
-pub struct Fence {
+pub(in crate::rfb) struct Fence {
     packet: [u8; 73],
 }
 
 impl Fence {
-    async fn read(reader: &mut (impl AsyncRead + Unpin)) -> RfbResult<Self> {
+    async fn read(reader: &mut (impl AsyncRead + Unpin)) -> Result<Self> {
         let mut packet = [0; 73];
         packet[0] = 248;
         reader.read_exact(&mut packet[1..9]).await?;
@@ -75,7 +75,7 @@ impl Fence {
 }
 
 #[derive(Debug)]
-pub enum ServerMsg {
+pub(in crate::rfb) enum ServerMsg {
     FramebufferUpdate(u16),
     Datagram([u8; 32]),
     Replay { epoch: u64, first: u64, count: u16 },
@@ -86,29 +86,29 @@ pub enum ServerMsg {
 }
 
 impl ServerMsg {
-    pub async fn read(tag: u8, reader: &mut impl TextRead) -> RfbResult<Self> {
+    pub(in crate::rfb) async fn read(tag: u8, input: &mut impl TextRead) -> Result<Self> {
         match tag {
             0 => {
-                reader.read_u8().await?;
-                Ok(Self::FramebufferUpdate(reader.read_u16().await?))
+                input.read_u8().await?;
+                Ok(Self::FramebufferUpdate(input.read_u16().await?))
             }
             2 => Ok(Self::Bell),
             3 => {
-                reader.read_exact(&mut [0; 3]).await?;
-                reader.read_text(TEXT_BYTES).await.map(Self::ServerCutText)
+                input.read_exact(&mut [0; 3]).await?;
+                input.read_text(TEXT_BYTES).await.map(Self::ServerCutText)
             }
             250 => {
                 let mut offer = [0; 32];
-                reader.read_exact(&mut offer).await?;
+                input.read_exact(&mut offer).await?;
                 Ok(Self::Datagram(offer))
             }
             251 => Ok(Self::Replay {
-                epoch: reader.read_u64().await?,
-                first: reader.read_u64().await?,
-                count: reader.read_u16().await?,
+                epoch: input.read_u64().await?,
+                first: input.read_u64().await?,
+                count: input.read_u16().await?,
             }),
             150 => Ok(Self::EndOfContinuousUpdates),
-            248 => Fence::read(reader).await.map(Self::Fence),
+            248 => Fence::read(input).await.map(Self::Fence),
             _ => Err(VncError::WrongServerMessage),
         }
     }

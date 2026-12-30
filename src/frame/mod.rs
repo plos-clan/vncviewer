@@ -1,10 +1,12 @@
 mod damage;
 mod geometry;
+mod raster;
 
 use std::sync::Arc;
 
 pub(crate) use damage::{Damage, Region};
 pub(crate) use geometry::{ImageSize, Rect};
+pub(crate) use raster::Raster;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C, align(4))]

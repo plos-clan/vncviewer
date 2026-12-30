@@ -13,10 +13,10 @@ use std::time::Instant;
 
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
-use winit::event::WindowEvent;
+use winit::event::{DeviceId, WindowEvent};
 use winit::event_loop::OwnedDisplayHandle;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-#[cfg(target_os = "linux")]
+#[cfg(any(windows, target_os = "linux"))]
 use winit::raw_window_handle::HasWindowHandle;
 use winit::window::{Window as NativeWindow, WindowId};
 
@@ -33,7 +33,7 @@ pub(crate) trait EventHandler {
     fn set_visible(&mut self, visible: bool);
 }
 
-type WakeProxy = EventLoopProxy<Wake>;
+pub(crate) type WakeProxy = EventLoopProxy<Wake>;
 
 pub(crate) enum Wake {
     Frame,
@@ -53,7 +53,7 @@ pub(crate) struct Window {
     pub(crate) native: Arc<NativeWindow>,
     pub(crate) proxy: WakeProxy,
     pub(crate) size: PhysicalSize<u32>,
-    pub(crate) pointer: Option<PhysicalPosition<f64>>,
+    pub(crate) pointer: Option<(DeviceId, PhysicalPosition<f64>)>,
     layout: Layout,
     pub(crate) repaint_ui: bool,
 }
@@ -65,11 +65,11 @@ impl Window {
         initial: LogicalSize<u32>,
     ) -> Result<Self, Box<dyn Error>> {
         let native = Arc::new(event_loop.create_window(Layout::attributes(initial))?);
-        #[cfg(target_os = "linux")]
+        #[cfg(any(windows, target_os = "linux"))]
         let handle = native.window_handle()?.as_raw();
         Ok(Self {
             #[cfg(any(windows, target_os = "linux"))]
-            _clipboard: clipboard::Listener::start(&native, &proxy),
+            _clipboard: clipboard::Listener::start(handle, &proxy),
             #[cfg(target_os = "linux")]
             mapping: x11::Mapping::observe(handle, &proxy),
             display: event_loop.owned_display_handle(),
@@ -184,8 +184,11 @@ where
             return;
         }
         match event {
-            WindowEvent::CursorMoved { position, .. } => {
-                app.window.pointer = Some(position);
+            WindowEvent::CursorMoved {
+                device_id,
+                position,
+            } => {
+                app.window.pointer = Some((device_id, position));
             }
             WindowEvent::CursorLeft { .. } => app.window.pointer = None,
             _ => {}

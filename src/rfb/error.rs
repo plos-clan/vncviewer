@@ -1,7 +1,7 @@
 use thiserror::Error;
 
 #[derive(Debug, Error)]
-pub enum VncError {
+pub(super) enum VncError {
     #[error("Unsupported security type {0}")]
     SecurityType(u32),
     #[error("Auth is required but no password provided")]

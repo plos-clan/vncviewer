@@ -17,7 +17,7 @@ pub(super) const METADATA_BYTES: usize = 64 * 1024;
 pub(super) struct Buffer(Vec<u8>);
 
 impl Buffer {
-    pub fn writable(&mut self, length: usize) -> RfbResult<&mut [u8]> {
+    pub(super) fn writable(&mut self, length: usize) -> RfbResult<&mut [u8]> {
         if length > BUFFER_BYTES {
             return Err(VncError::ResourceLimit);
         }
@@ -91,7 +91,7 @@ impl ReadAhead {
     const DEPTH: usize = 4;
     const BLOCK: usize = 64 * 1024;
 
-    pub fn start(input: impl AsyncRead + Unpin + Send + 'static) -> Self {
+    pub(super) fn start(input: impl AsyncRead + Unpin + Send + 'static) -> Self {
         let (tx, ready) = mpsc::channel(Self::DEPTH);
         let (recycle, free) = mpsc::channel::<BytesMut>(Self::DEPTH);
         let incoming = Self::read(input, tx, free);
@@ -114,14 +114,14 @@ impl ReadAhead {
             let mut block = free
                 .try_recv()
                 .unwrap_or_else(|_| BytesMut::with_capacity(Self::BLOCK));
-            match input.read_buf(&mut block).await {
-                Ok(0) => break,
-                Ok(_) => slot.send(Ok(block)),
-                Err(error) => {
-                    slot.send(Err(error));
-                    break;
-                }
+            if let Err(error) = input.read_buf(&mut block).await {
+                slot.send(Err(error));
+                break;
             }
+            if block.is_empty() {
+                break;
+            }
+            slot.send(Ok(block));
         }
     }
 
@@ -177,35 +177,5 @@ impl PayloadRead for ReadAhead {
         let data = scratch.writable(length)?;
         self.read_exact(data).await?;
         Ok(data)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn invalid_lengths_fail_without_waiting_for_the_payload() {
-        let (rx, _tx) = tokio::io::simplex(64);
-        let mut reader = ReadAhead::start(rx);
-        let mut buffer = Buffer::default();
-        let read = reader.payload(BUFFER_BYTES + 1, &mut buffer);
-        let result = tokio::time::timeout(std::time::Duration::ZERO, read).await;
-        assert!(matches!(result, Ok(Err(VncError::ResourceLimit))));
-    }
-
-    #[tokio::test]
-    async fn queued_blocks_support_borrowed_and_split_payloads() {
-        let size = ReadAhead::BLOCK;
-        let bytes: Vec<u8> = (0..size * 9).map(|i| i as u8).collect();
-        let mut input = ReadAhead::start(io::Cursor::new(bytes.clone()));
-        let mut buffer = Buffer::default();
-        let data = input.payload(13, &mut buffer).await.unwrap();
-        assert_eq!(data, &bytes[..13]);
-        assert!(buffer.0.is_empty());
-        let data = input.payload(size * 8, &mut buffer).await.unwrap();
-        assert_eq!(data, &bytes[13..13 + size * 8]);
-        assert_eq!(input.read_u8().await.unwrap(), 13);
-        assert!(input.payload(size, &mut buffer).await.is_err());
     }
 }

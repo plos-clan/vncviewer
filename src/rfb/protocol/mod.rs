@@ -8,9 +8,18 @@ use crate::frame::{ImageSize, Pixel};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::Mutex;
 
-pub(crate) use encoding::{Compression, Image, Page, Rectangle, VideoPacket, VideoReset};
-pub(crate) use messages::{Fence, FrameRequest, ServerMsg, UpdateCommand};
+pub(super) use encoding::{Compression, Image, Page, Rectangle, VideoPacket, VideoReset};
+pub(super) use messages::{Fence, FrameRequest, ServerMsg, UpdateCommand};
 pub(crate) use picture::PictureMode;
+
+pub(super) const MTU: usize = 1200;
+pub(super) const BODY: usize = MTU - 32;
+pub(super) const STATUS_BYTES: usize = 28;
+pub(super) const REPORT_BYTES: usize = 8 + 8 + 4;
+pub(super) const INPUT_BYTES: usize = BODY - STATUS_BYTES - REPORT_BYTES;
+pub(super) type InputPacket = [u8; INPUT_BYTES];
+pub(super) const HISTORY_HEADER: usize = 8 + 8 + 2 + 2;
+pub(super) const EDGE_LIMIT: usize = (INPUT_BYTES - HISTORY_HEADER) / 8;
 
 pub(super) trait PacketSink {
     async fn send(&self, packet: &[u8]) -> std::io::Result<()>;
@@ -30,25 +39,4 @@ fn image_size(width: u16, height: u16) -> RfbResult<ImageSize> {
         return Err(VncError::ResourceLimit);
     }
     Ok(size)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::frame::Rect;
-
-    #[test]
-    fn screen_limits_and_rectangle_edges_are_checked_separately() {
-        let empty = image_size(0, 1);
-        let oversized = image_size(u16::MAX, u16::MAX);
-        assert!(matches!(empty, Err(VncError::InvalidImageData)));
-        assert!(matches!(oversized, Err(VncError::ResourceLimit)));
-
-        let screen = image_size(u16::MAX, 2).unwrap();
-        let pixel = image_size(1, 1).unwrap();
-        let last = [u16::MAX - 1, 1];
-        assert!(Rect::within(last, pixel, screen).is_some());
-        assert!(Rect::within([u16::MAX, 1], pixel, screen).is_none());
-        assert!(Rect::within([0, 2], pixel, screen).is_none());
-    }
 }

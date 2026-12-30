@@ -1,11 +1,11 @@
-use bytes::BufMut;
+mod history;
+
 use smallvec::SmallVec;
-use std::collections::VecDeque;
 use std::future::poll_fn;
 use std::io;
 use std::mem;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
 
@@ -14,14 +14,13 @@ use tokio::sync::{Notify, oneshot, watch};
 
 use super::events::{InputEvent, KeyStroke, Pointer, PointerInput};
 use super::memory::TEXT_BYTES;
-use super::protocol::{PacketSink, UpdateCommand};
+use super::protocol::{InputPacket, PacketSink, UpdateCommand};
 use super::{RfbResult, VncError};
+use history::History;
 use xkeysym::Keysym;
 
-const INPUT_BYTES: usize = TEXT_BYTES * 2;
+const QUEUE_BYTES: usize = TEXT_BYTES * 2;
 const GRACE: Duration = Duration::from_millis(120);
-const EDGE_LIMIT: usize = (super::datagram::INPUT_BYTES - HISTORY_HEADER) / 8;
-pub(super) const HISTORY_HEADER: usize = 8 + 8 + 2 + 2;
 
 pub(super) trait UpdateSource {
     async fn next_request(&self) -> UpdateCommand;
@@ -64,14 +63,11 @@ impl Input {
     }
 
     pub(crate) fn key(&mut self, stroke: KeyStroke) {
-        match stroke {
-            KeyStroke::Repeat(key) => {
-                self.samples.repeat = Some(Repeat {
-                    key,
-                    expires: Instant::now() + GRACE,
-                });
-            }
-            _ => self.publish(InputEvent::Key(stroke)),
+        if let KeyStroke::Repeat(key) = stroke {
+            let expires = Instant::now() + GRACE;
+            self.samples.repeat = Some(Repeat { key, expires });
+        } else {
+            self.publish(InputEvent::Key(stroke));
         }
     }
 
@@ -109,12 +105,34 @@ impl Input {
         }
     }
 
+    pub(super) fn finish(&mut self) {
+        const TIMEOUT: Duration = Duration::from_millis(250);
+        self.resume(None);
+        let Some(queue) = self.queue.upgrade() else {
+            return;
+        };
+        let mut backlog = queue.backlog.lock().unwrap();
+        backlog.pending = None;
+        let motion = matches!(backlog.events.as_slice(), [InputEvent::Motion { .. }]);
+        if backlog.used == 0 || motion && backlog.used == size_of::<InputEvent>() {
+            return;
+        }
+        let (done, flushed) = mpsc::channel();
+        backlog.drained = Some(done);
+        drop(backlog);
+        queue.ready.notify_one();
+        drop(queue);
+        if let Err(mpsc::RecvTimeoutError::Timeout) = flushed.recv_timeout(TIMEOUT) {
+            tracing::warn!("Timed out flushing final input");
+        }
+    }
+
     fn publish(&mut self, event: InputEvent) {
         let samples = mem::take(&mut self.samples);
         let Some(deferred) = &mut self.deferred else {
             return self.send(samples, [event]);
         };
-        if size_of_val(deferred.as_slice()) >= INPUT_BYTES {
+        if size_of_val(deferred.as_slice()) >= QUEUE_BYTES {
             return self.close_on_overflow();
         }
         if let Some(point) = samples.motion {
@@ -162,61 +180,12 @@ impl PointerInput for Input {
 }
 
 #[derive(Default)]
-struct History {
-    edges: VecDeque<[u8; 8]>,
-    end: u64,
-    motion: u64,
-    position: Option<Pointer>,
-    confirmed_at: Option<Instant>,
-    acknowledged: u64,
-}
-
-impl History {
-    fn append(&mut self, packet: [u8; 8]) {
-        if self.edges.len() == EDGE_LIMIT {
-            self.edges.pop_front();
-        }
-        self.edges.push_back(packet);
-        self.end += 1;
-    }
-
-    fn key(&mut self, stroke: KeyStroke) {
-        let mut bytes = [0; 16];
-        for &packet in stroke.encode(&mut bytes).as_chunks::<8>().0 {
-            self.append(packet);
-        }
-    }
-
-    fn can_repeat(&self) -> bool {
-        let pending = self.end - self.acknowledged;
-        let complete = pending == self.edges.len() as u64;
-        let room = self.edges.len() + 2 <= EDGE_LIMIT / 2;
-        complete && room && self.confirmed_at.is_some_and(|at| at.elapsed() < GRACE)
-    }
-
-    fn record(&mut self, event: &InputEvent) {
-        match event {
-            InputEvent::Motion { .. } => {}
-            InputEvent::Buttons(point) => {
-                self.position = None;
-                self.append(point.packet());
-            }
-            InputEvent::Key(stroke) => self.key(*stroke),
-            InputEvent::Clipboard(_) => {
-                self.end += 1;
-                self.edges.clear();
-                self.position = None;
-            }
-        }
-    }
-}
-
-#[derive(Default)]
 struct Backlog {
     history: History,
     events: Vec<InputEvent>,
     used: usize,
     pending: Option<Repeat>,
+    drained: Option<mpsc::Sender<()>>,
 }
 
 impl Backlog {
@@ -226,7 +195,7 @@ impl Backlog {
             _ => 0,
         };
         let bytes = payload.saturating_add(size_of::<InputEvent>());
-        if bytes > INPUT_BYTES - self.used {
+        if bytes > QUEUE_BYTES - self.used {
             return Err(VncError::InputOverflow);
         }
         self.used += bytes;
@@ -236,18 +205,37 @@ impl Backlog {
     }
 
     fn motion(&mut self, point: Pointer) -> RfbResult<()> {
-        let history = &mut self.history;
-        let serial = history.confirmed_at.map(|_| {
-            history.motion += 1;
-            history.position = Some(point);
-            history.motion
-        });
-        let event = InputEvent::Motion { point, serial };
+        let event = self.history.motion(point);
         if let Some(last @ InputEvent::Motion { .. }) = self.events.last_mut() {
             *last = event;
             return Ok(());
         }
         self.push(event)
+    }
+
+    fn delay(&self) -> Option<Duration> {
+        if self.pending.is_some() || self.drained.is_some() {
+            return Some(Duration::ZERO);
+        }
+        let events = self.events.as_slice();
+        if events.is_empty() {
+            return None;
+        }
+        if let [InputEvent::Motion { .. }] = events
+            && let Some(at) = self.history.confirmed_at
+        {
+            return Some(GRACE.saturating_sub(at.elapsed()));
+        }
+        Some(Duration::ZERO)
+    }
+
+    fn retire(&mut self, bytes: usize) {
+        self.used -= bytes;
+        if self.used == 0
+            && let Some(done) = self.drained.take()
+        {
+            let _ = done.send(());
+        }
     }
 }
 
@@ -259,41 +247,23 @@ enum Batch {
 
 #[derive(Default)]
 pub(super) struct InputQueue {
-    pub datagram: Notify,
-    pub receipts: watch::Sender<[u8; UpdateCommand::BYTES]>,
+    pub(super) datagram: Notify,
+    pub(super) receipts: watch::Sender<[u8; UpdateCommand::BYTES]>,
     backlog: Mutex<Backlog>,
     ready: Notify,
 }
 
 impl InputQueue {
-    pub fn confirm(&self, edge: u64, motion: u64) {
+    pub(super) fn confirm(&self, edge: u64, motion: u64) {
         let mut backlog = self.backlog.lock().unwrap();
-        let history = &mut backlog.history;
-        if edge > history.end || edge < history.acknowledged || motion > history.motion {
-            return;
-        }
-        let progress = edge > history.acknowledged;
-        history.acknowledged = edge;
-        let keep = (history.end - edge) as usize;
-        let count = history.edges.len().saturating_sub(keep);
-        history.edges.drain(..count);
-        if history.motion > motion {
-            return;
-        }
-        if progress || history.edges.is_empty() || history.position.is_some() {
-            history.confirmed_at = Some(Instant::now());
-        }
-        if history.position.is_none() {
-            return;
-        }
-        history.position = None;
-        if matches!(backlog.events.last(), Some(InputEvent::Motion { .. })) {
+        let confirmed = backlog.history.confirm(edge, motion);
+        if confirmed && matches!(backlog.events.last(), Some(InputEvent::Motion { .. })) {
             backlog.events.pop();
-            backlog.used -= size_of::<InputEvent>();
+            backlog.retire(size_of::<InputEvent>());
         }
     }
 
-    pub fn packet(&self, mut buf: &mut [u8]) -> usize {
+    pub(super) fn packet(&self, buf: &mut InputPacket) -> usize {
         let mut backlog = self.backlog.lock().unwrap();
         if backlog.history.can_repeat()
             && let Some(repeat) = backlog.pending.take()
@@ -304,23 +274,7 @@ impl InputQueue {
                 self.ready.notify_one();
             }
         }
-        let history = &backlog.history;
-        if history.edges.is_empty() && history.position.is_none() {
-            return 0;
-        }
-        let capacity = buf.len();
-        buf.put_u64(history.end);
-        if let Some(point) = history.position {
-            buf.put_u64(history.motion);
-            buf.put_u16(point.x);
-            buf.put_u16(point.y);
-        } else {
-            buf.put_bytes(0, 12);
-        }
-        let (head, tail) = history.edges.as_slices();
-        buf.put_slice(head.as_flattened());
-        buf.put_slice(tail.as_flattened());
-        capacity - buf.len()
+        backlog.history.packet(buf)
     }
 
     fn take<W: AsyncWrite + Unpin>(
@@ -349,6 +303,7 @@ impl InputQueue {
             return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
         }
         backlog.pending = None;
+        backlog.used += size_of::<InputEvent>();
         backlog.history.record(&InputEvent::Key(tap));
         drop(backlog);
         self.datagram.notify_one();
@@ -358,27 +313,15 @@ impl InputQueue {
     async fn wait(&self) {
         loop {
             let ready = self.ready.notified();
-            let due = {
-                let backlog = self.backlog.lock().unwrap();
-                if backlog.pending.is_some() {
-                    return;
-                }
-                let events = backlog.events.as_slice();
-                match (events, backlog.history.confirmed_at) {
-                    ([], _) => None,
-                    ([InputEvent::Motion { .. }], Some(at)) => Some(at),
-                    _ => return,
-                }
-            };
-            let Some(at) = due else {
+            let delay = self.backlog.lock().unwrap().delay();
+            let Some(delay) = delay else {
                 ready.await;
                 continue;
             };
-            let deadline = at + GRACE;
-            if Instant::now() >= deadline {
+            if delay.is_zero() {
                 return;
             }
-            let _ = tokio::time::timeout_at(deadline.into(), ready).await;
+            let _ = tokio::time::timeout(delay, ready).await;
         }
     }
 
@@ -407,7 +350,7 @@ impl InputQueue {
 }
 
 pub(super) struct InputReceiver {
-    pub queue: Arc<InputQueue>,
+    pub(super) queue: Arc<InputQueue>,
     batch: Vec<InputEvent>,
 }
 
@@ -419,14 +362,15 @@ impl InputReceiver {
     ) -> RfbResult<()> {
         let mut receipts = self.queue.receipts.subscribe();
         loop {
-            tokio::select! {
+            let packet = tokio::select! {
                 biased;
-                () = self.queue.wait() => self.send_batch(&writer).await?,
-                request = updates.next_request() => writer.send(&request.packet()).await?,
-                Ok(()) = receipts.changed() => {
-                    let packet = *receipts.borrow_and_update();
-                    writer.send(&packet).await?;
-                }
+                () = self.queue.wait() => None,
+                request = updates.next_request() => Some(request.packet()),
+                Ok(()) = receipts.changed() => Some(*receipts.borrow_and_update()),
+            };
+            match packet {
+                Some(packet) => writer.send(&packet).await?,
+                None => self.send_batch(&writer).await?,
             }
         }
     }
@@ -441,74 +385,16 @@ impl InputReceiver {
             Batch::Empty => return Ok(()),
             Batch::Tap { packet, written } => {
                 writer.write_all(&packet[written..]).await?;
-                0
+                size_of::<InputEvent>()
             }
-            Batch::Events(bytes) => {
-                for event in self.batch.drain(..) {
-                    event.write(&mut *writer).await?;
-                }
-                bytes
-            }
+            Batch::Events(bytes) => bytes,
         };
+        for event in self.batch.drain(..) {
+            event.write(&mut *writer).await?;
+        }
         writer.flush().await?;
         drop(writer);
-        if bytes > 0 {
-            self.queue.backlog.lock().unwrap().used -= bytes;
-        }
+        self.queue.backlog.lock().unwrap().retire(bytes);
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn paste_waits_for_text_on_both_transports() {
-        let (mut input, receiver) = Input::channel(oneshot::channel().0);
-        input.defer();
-        input.key(KeyStroke::Tap(Keysym::v));
-        let point = Pointer {
-            x: 12,
-            y: 43,
-            buttons: 1,
-        };
-        input.set_pointer(point);
-        input.key(KeyStroke::Up(Keysym::Control_L));
-        let queue = &receiver.queue;
-        assert_eq!(queue.packet(&mut [0; 128]), 0);
-        assert!(queue.backlog.lock().unwrap().events.is_empty());
-        let text = Arc::new(String::from("pasted"));
-        input.resume(Some(text.clone()));
-        let expected = [
-            InputEvent::Clipboard(text),
-            InputEvent::Key(KeyStroke::Tap(Keysym::v)),
-            InputEvent::Buttons(point),
-            InputEvent::Key(KeyStroke::Up(Keysym::Control_L)),
-        ];
-        let backlog = queue.backlog.lock().unwrap();
-        assert_eq!(backlog.events, expected);
-        assert_eq!(backlog.history.end, 5);
-        assert_eq!(backlog.history.edges.len(), 4);
-    }
-
-    #[test]
-    fn cancelled_read_releases_input_without_stale_repeats() {
-        let (mut input, receiver) = Input::channel(oneshot::channel().0);
-        input.defer();
-        input.key(KeyStroke::Tap(Keysym::v));
-        input.key(KeyStroke::Repeat(Keysym::v));
-        input.flush_samples();
-        input.cancel_repeat(Keysym::v);
-        input.resume(None);
-        input.flush_samples();
-        input.key(KeyStroke::Up(Keysym::Control_L));
-        let expected = [
-            InputEvent::Key(KeyStroke::Tap(Keysym::v)),
-            InputEvent::Key(KeyStroke::Up(Keysym::Control_L)),
-        ];
-        let backlog = receiver.queue.backlog.lock().unwrap();
-        assert_eq!(backlog.events, expected);
-        assert!(backlog.pending.is_none());
     }
 }

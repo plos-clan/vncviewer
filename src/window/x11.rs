@@ -42,7 +42,7 @@ impl Mapping {
         })
     }
 
-    pub fn device(&mut self, id: DeviceId, event: DeviceEvent) {
+    pub(super) fn device(&mut self, id: DeviceId, event: DeviceEvent) {
         self.release = None;
         let DeviceEvent::Button {
             button,
@@ -61,7 +61,7 @@ impl Mapping {
         self.release = Some((id, MouseScrollDelta::LineDelta(x, y)));
     }
 
-    pub fn wheel_release(&mut self, event: &WindowEvent) -> bool {
+    pub(super) fn wheel_release(&mut self, event: &WindowEvent) -> bool {
         if matches!(event, WindowEvent::ModifiersChanged(_)) {
             return false;
         }

@@ -6,15 +6,20 @@ use super::Region;
 pub(crate) struct ImageSize([NonZeroU16; 2]);
 
 impl ImageSize {
-    pub fn new(width: u16, height: u16) -> Option<Self> {
+    pub(crate) fn new(width: u16, height: u16) -> Option<Self> {
         Some(Self([NonZeroU16::new(width)?, NonZeroU16::new(height)?]))
     }
 
-    pub fn dimensions(self) -> [usize; 2] {
+    pub(crate) fn region(self, origin: [u16; 2], size: Self) -> Option<Rect> {
+        let rect = Rect { origin, size };
+        Rect::from(self).covers(rect).then_some(rect)
+    }
+
+    pub(crate) fn dimensions(self) -> [usize; 2] {
         self.0.map(|axis| usize::from(axis.get()))
     }
 
-    pub fn area(self) -> usize {
+    pub(crate) fn area(self) -> usize {
         let [width, height] = self.dimensions();
         width * height
     }
@@ -22,8 +27,8 @@ impl ImageSize {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct Rect {
-    pub origin: [u16; 2],
-    pub size: ImageSize,
+    pub(crate) origin: [u16; 2],
+    pub(crate) size: ImageSize,
 }
 
 impl From<ImageSize> for Rect {
@@ -36,17 +41,35 @@ impl From<ImageSize> for Rect {
 }
 
 impl Rect {
-    pub fn within(origin: [u16; 2], size: ImageSize, screen: ImageSize) -> Option<Self> {
-        let rect = Self { origin, size };
-        Self::from(screen).covers(rect).then_some(rect)
+    pub(crate) fn intersect(self, other: Self) -> Option<Self> {
+        let [x, y] = self.origin;
+        let [left, top] = other.origin;
+        let [w, h] = self.size.0.map(NonZeroU16::get);
+        let [width, height] = other.size.0.map(NonZeroU16::get);
+        let origin = [x.max(left), y.max(top)];
+        let right = (x + w).min(left + width);
+        let bottom = (y + h).min(top + height);
+        let size = ImageSize::new(
+            right.checked_sub(origin[0])?,
+            bottom.checked_sub(origin[1])?,
+        )?;
+        Some(Self { origin, size })
     }
 
-    pub fn offset(self, stride: usize) -> usize {
+    pub(crate) fn relative_to(self, parent: Self) -> Self {
+        let origin = std::array::from_fn(|i| self.origin[i] - parent.origin[i]);
+        Self {
+            origin,
+            size: self.size,
+        }
+    }
+
+    pub(crate) fn offset(self, stride: usize) -> usize {
         let [x, y] = self.origin.map(usize::from);
         y * stride + x
     }
 
-    pub fn covers(self, other: Self) -> bool {
+    pub(crate) fn covers(self, other: Self) -> bool {
         let [x, y] = self.origin;
         let [left, top] = other.origin;
         if left < x || top < y {

@@ -5,8 +5,9 @@ use bytes::{Buf, BufMut};
 use reed_solomon_simd::ReedSolomonDecoder;
 use smallvec::SmallVec;
 
-use super::{BODY, Order, Position, RETRY, Update};
+use super::{Order, Position, RETRY, Update};
 use crate::rfb::memory::BUFFER_BYTES;
+use crate::rfb::protocol::{BODY, REPORT_BYTES};
 
 const FRAGMENT: usize = BODY - 26;
 
@@ -134,7 +135,7 @@ impl Block {
         let spacing = elapsed / intervals as u32;
         buf.put_u64(self.id);
         buf.put_u32(spacing.as_nanos().min(u32::MAX.into()) as u32);
-        20
+        REPORT_BYTES
     }
 
     fn missing(&self, mut buf: &mut [u8]) -> usize {
@@ -195,12 +196,12 @@ pub(super) struct Assembly {
     decoder: Option<ReedSolomonDecoder>,
     epoch: u64,
     delivered: u64,
-    pub latest: u64,
-    pub broken: bool,
+    pub(super) latest: u64,
+    pub(super) broken: bool,
 }
 
 impl Assembly {
-    pub fn receive(&mut self, mut data: &[u8]) {
+    pub(super) fn receive(&mut self, mut data: &[u8]) {
         let Some((id, index, layout)) = Layout::read(&mut data) else {
             return;
         };
@@ -247,7 +248,7 @@ impl Assembly {
         Some(at)
     }
 
-    pub fn advance(&mut self, position: Position) {
+    pub(super) fn advance(&mut self, position: Position) {
         self.epoch = position.epoch;
         self.delivered = self.delivered.max(position.decoded);
         self.blocks.retain(|b| b.layout.epoch >= self.epoch);
@@ -256,7 +257,7 @@ impl Assembly {
         self.broken = false;
     }
 
-    pub fn reset(&mut self) {
+    pub(super) fn reset(&mut self) {
         self.blocks.clear();
         self.memory = 0;
         self.delivered = self.delivered.max(self.latest);
@@ -302,7 +303,7 @@ impl Assembly {
         Ok(update)
     }
 
-    pub fn release(&mut self, updates: &tokio::sync::mpsc::Sender<Update>) {
+    pub(super) fn release(&mut self, updates: &tokio::sync::mpsc::Sender<Update>) {
         while let Some(at) = self.ready() {
             let Ok(slot) = updates.try_reserve() else {
                 return;
@@ -315,13 +316,13 @@ impl Assembly {
         }
     }
 
-    pub fn recycle(&mut self, update: Update) {
+    pub(super) fn recycle(&mut self, update: Update) {
         if update.data.capacity() > self.spare.capacity() {
             self.spare = update.data;
         }
     }
 
-    pub fn report(&self, mut buf: &mut [u8]) -> usize {
+    pub(super) fn report(&self, mut buf: &mut [u8]) -> usize {
         if self.broken {
             buf.put_u64(u64::MAX);
             buf.put_u64(self.delivered);

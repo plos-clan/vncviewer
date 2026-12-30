@@ -1,7 +1,7 @@
 use std::time::Instant;
 
 use egui::{Id, Popup, Pos2, Ui};
-use winit::event::WindowEvent;
+use winit::event::{KeyEvent, WindowEvent};
 use winit::keyboard::NamedKey;
 use xkeysym::Keysym;
 
@@ -11,7 +11,7 @@ use crate::window::{Layout, Window};
 
 use super::clipboard::ClipboardSync;
 use super::keys::Keys;
-use super::viewer::VncViewer;
+use super::pointer::PointerState;
 
 const CTRL_ALT_DEL: &[KeyStroke] = &[
     KeyStroke::Down(Keysym::Control_L),
@@ -33,15 +33,15 @@ pub(super) enum Action {
     Fullscreen(bool),
 }
 
-pub(super) enum Route {
+pub(super) enum Route<'a> {
     Desktop,
     Local,
-    Menu,
+    Menu(&'a mut Option<Pos2>),
 }
 
 enum View {
     Connecting(Instant),
-    Desktop(VncViewer),
+    Desktop(PointerState),
     Failed(String),
 }
 
@@ -50,8 +50,14 @@ pub(super) struct VncSession {
     pub(super) clipboard: ClipboardSync,
     keys: Keys,
     view: View,
-    pub menu_position: Option<Pos2>,
+    menu_position: Option<Pos2>,
     fullscreen: bool,
+}
+
+impl Drop for VncSession {
+    fn drop(&mut self) {
+        self.release();
+    }
 }
 
 impl VncSession {
@@ -67,10 +73,10 @@ impl VncSession {
     }
 
     pub(super) fn present(&mut self, window: &mut Window) -> Option<Desktop> {
-        let updates = self.connection.take();
-        if updates.reconnected {
-            self.clipboard.reconnect();
-        }
+        let updates = self.connection.display.take().unwrap_or_else(|_| {
+            self.reconnect();
+            self.connection.display.take().unwrap_or_default()
+        });
         if let Some(text) = updates.text {
             self.clipboard.receive(text, &mut self.connection.input);
         }
@@ -84,13 +90,13 @@ impl VncSession {
         let frame = updates.frame?;
         let size = frame.size.dimensions().map(|n| n as u32);
         window.set_layout(Layout::Desktop(size.into()));
-        let desktop = Desktop::fit(frame, window.size.into());
+        let desktop = Desktop::fit(frame, window.size.into())?;
         let transform = desktop.transform.inverse();
         match &mut self.view {
             View::Desktop(viewer) => viewer.transform = transform,
             View::Connecting(start) => {
                 tracing::info!(elapsed = ?start.elapsed(), "First frame ready");
-                self.view = View::Desktop(VncViewer::new(transform));
+                self.view = View::Desktop(PointerState::new(transform));
                 let focused = window.native.has_focus();
                 self.clipboard.focus(focused, &mut self.connection.input);
             }
@@ -99,27 +105,35 @@ impl VncSession {
         Some(desktop)
     }
 
-    pub fn flush(&mut self) -> Option<Instant> {
+    pub(super) fn flush(&mut self) -> Option<Instant> {
         let deadline = self.clipboard.flush(&mut self.connection.input);
         self.connection.input.flush_samples();
         deadline
     }
 
-    pub fn set_visible(&mut self, visible: bool) {
+    pub(super) fn set_visible(&mut self, visible: bool) {
         if !visible {
             self.release();
         }
-        self.connection.set_visible(visible);
+        if self.connection.display.set_visible(visible).is_err() {
+            self.reconnect();
+        }
     }
 
-    pub fn show(&mut self, ui: &mut Ui) -> Action {
+    fn reconnect(&mut self) {
+        self.release();
+        self.connection.reopen();
+        self.clipboard.reconnect();
+    }
+
+    pub(super) fn show(&mut self, ui: &mut Ui) -> Action {
         if let View::Failed(error) = &self.view {
             return Self::failure(ui, error);
         }
         self.menu(ui)
     }
 
-    pub fn local(&self) -> bool {
+    pub(super) fn local(&self) -> bool {
         self.menu_position.is_some() || matches!(self.view, View::Failed(_))
     }
 
@@ -141,30 +155,41 @@ impl VncSession {
         }
     }
 
-    pub fn input(&mut self, window: &Window, event: &WindowEvent) -> Route {
+    pub(super) fn input(&mut self, window: &Window, event: &WindowEvent) -> Route<'_> {
         let View::Desktop(viewer) = &mut self.view else {
             return Route::Local;
         };
-        if let WindowEvent::Focused(focused) = *event {
-            let input = &mut self.connection.input;
-            self.clipboard.focus(focused, input);
+        let input = &mut self.connection.input;
+        let local = self.menu_position.is_some();
+        if let WindowEvent::Focused(focused) = event {
+            self.clipboard.focus(*focused, input);
             if !focused {
-                self.keys.release_all(input);
+                self.release();
             }
+            return if local { Route::Local } else { Route::Desktop };
         }
-        if self.menu_position.is_some() {
+        if local {
             return Route::Local;
         }
-        let WindowEvent::KeyboardInput {
-            event: key,
-            is_synthetic,
-            ..
-        } = event
-        else {
-            viewer.pointer(window.pointer, event, &mut self.connection.input);
-            return Route::Desktop;
-        };
-        if *is_synthetic && key.state.is_pressed() {
+        match event {
+            WindowEvent::ModifiersChanged(mods) => {
+                self.keys.reconcile(mods.state(), input);
+            }
+            WindowEvent::KeyboardInput {
+                event: key,
+                is_synthetic,
+                ..
+            } => return self.key(key, *is_synthetic),
+            _ => {
+                let position = window.pointer.map(|(_, position)| position);
+                viewer.pointer(position, event, input)
+            }
+        }
+        Route::Desktop
+    }
+
+    fn key(&mut self, key: &KeyEvent, synthetic: bool) -> Route<'_> {
+        if synthetic && key.state.is_pressed() {
             return Route::Desktop;
         }
         if key.logical_key == NamedKey::F8 {
@@ -172,7 +197,7 @@ impl VncSession {
                 return Route::Desktop;
             }
             self.release();
-            return Route::Menu;
+            return Route::Menu(&mut self.menu_position);
         }
         let input = &mut self.connection.input;
         if self.keys.pastes(key) {

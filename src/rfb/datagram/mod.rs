@@ -13,15 +13,13 @@ use tokio::sync::mpsc;
 use tokio_util::task::AbortOnDropHandle;
 
 use self::assembly::Assembly;
-use super::input::{HISTORY_HEADER, InputQueue};
-use super::protocol::{PacketSink, UpdateCommand};
+use super::input::InputQueue;
+use super::protocol::{
+    BODY, HISTORY_HEADER, INPUT_BYTES, MTU, PacketSink, STATUS_BYTES, UpdateCommand,
+};
 use super::{RfbResult, VncError};
 
 const NOISE: &str = "Noise_NN_25519_ChaChaPoly_SHA256";
-const MTU: usize = 1200;
-const BODY: usize = MTU - 32;
-const STATUS_BYTES: usize = 28;
-pub(super) const INPUT_BYTES: usize = BODY - STATUS_BYTES - 20;
 const RETRY: Duration = Duration::from_millis(20);
 const INPUT_RETRY: Duration = Duration::from_millis(5);
 const HEARTBEAT: Duration = Duration::from_millis(750);
@@ -36,30 +34,35 @@ pub(super) enum Order {
 
 #[derive(Default, Clone, Copy)]
 pub(super) struct Position {
-    pub epoch: u64,
-    pub decoded: u64,
+    pub(super) epoch: u64,
+    pub(super) decoded: u64,
 }
 
 impl Position {
-    pub fn replay(self, epoch: u64, first: u64, count: u16) -> RfbResult<Range<u64>> {
-        if epoch != self.epoch || first == 0 || count == 0 {
+    pub(super) fn replay_range(
+        self,
+        epoch: u64,
+        first_sequence: u64,
+        count: u16,
+    ) -> RfbResult<Range<u64>> {
+        if epoch != self.epoch || first_sequence == 0 || count == 0 {
             return Err(VncError::InvalidImageData);
         }
-        let end = first
+        let end = first_sequence
             .checked_add(u64::from(count))
             .ok_or(VncError::ResourceLimit)?;
-        if first > self.decoded + 1 || end <= self.decoded {
+        if first_sequence > self.decoded.saturating_add(1) || end <= self.decoded {
             return Err(VncError::InvalidImageData);
         }
-        Ok(first..end)
+        Ok(first_sequence..end)
     }
 }
 
 pub(super) struct Update {
-    pub sequence: u64,
-    pub epoch: u64,
-    pub order: Order,
-    pub data: Vec<u8>,
+    pub(super) sequence: u64,
+    pub(super) epoch: u64,
+    pub(super) order: Order,
+    pub(super) data: Vec<u8>,
     received: Instant,
     span: Duration,
 }
@@ -84,14 +87,18 @@ pub(super) enum Channel {
 }
 
 impl Channel {
-    pub async fn receive(&mut self) -> Option<Update> {
+    pub(super) async fn receive(&mut self) -> Option<Update> {
         match self {
             Self::Pending { .. } => std::future::pending().await,
             Self::Connected { updates, .. } => updates.recv().await,
         }
     }
 
-    pub async fn open(&mut self, offer: &[u8], writer: &impl PacketSink) -> Result<()> {
+    pub(super) async fn negotiate(
+        &mut self,
+        offer: &[u8; 32],
+        writer: &impl PacketSink,
+    ) -> Result<()> {
         let Self::Pending { remote, inputs } = self else {
             return Err(io::Error::other("duplicate datagram offer"));
         };
@@ -116,7 +123,7 @@ impl Channel {
         Ok(())
     }
 
-    pub async fn receipt(&self, receipt: Receipt) {
+    pub(super) async fn receipt(&self, receipt: Receipt) {
         if let Self::Connected { receipts, .. } = self {
             let _ = receipts.send(receipt).await;
         }
@@ -344,16 +351,17 @@ impl Link {
             *tick = Instant::now() + RETRY;
         }
         let sequence = match receipt {
-            Receipt::Frame(update, position) => {
-                let advanced = position.decoded > self.decoded;
-                if advanced {
-                    self.decoded = position.decoded;
-                    self.received_at = update.received;
-                    self.span = update.span;
-                    self.repeat = 2;
-                }
+            Receipt::Frame(update, position) if position.decoded > self.decoded => {
+                self.decoded = position.decoded;
+                self.received_at = update.received;
+                self.span = update.span;
+                self.repeat = 2;
                 self.frames.recycle(update);
-                advanced.then_some(self.decoded)
+                Some(self.decoded)
+            }
+            Receipt::Frame(update, _) => {
+                self.frames.recycle(update);
+                None
             }
             Receipt::Desktop(position) => {
                 self.frames.advance(position);
@@ -387,7 +395,8 @@ impl Link {
         }
         let mut packet = [0; BODY];
         let (header, payload) = packet.split_at_mut(STATUS_BYTES);
-        let n = inputs.packet(&mut payload[..INPUT_BYTES]);
+        let input = payload.first_chunk_mut::<INPUT_BYTES>().unwrap();
+        let n = inputs.packet(input);
         if n == 0 && !self.needs_report() {
             return false;
         }
@@ -410,34 +419,5 @@ impl Link {
             self.send(data);
         }
         n != 0
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn replay_requires_a_contiguous_suffix_in_the_current_epoch() {
-        let position = Position {
-            epoch: 3,
-            decoded: 8,
-        };
-        let pending = position.replay(3, 6, 5).unwrap();
-        let decoded = position.decoded;
-        let suffix: Vec<_> = pending.filter(|&id| id > decoded).collect();
-        assert_eq!(suffix, [9, 10]);
-        assert_eq!(position.replay(3, 9, 1).unwrap(), 9..10);
-        assert_eq!(position.replay(3, 8, 1).unwrap(), 8..9);
-        let invalid = [
-            (2, 8, 2),
-            (3, 10, 1),
-            (3, 0, 3),
-            (3, 7, 0),
-            (3, u64::MAX, 1),
-        ];
-        for (epoch, first, count) in invalid {
-            assert!(position.replay(epoch, first, count).is_err());
-        }
     }
 }

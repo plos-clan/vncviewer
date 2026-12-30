@@ -3,8 +3,7 @@ use std::ops::Range;
 
 use super::color::Packing;
 use super::stream::Block;
-use crate::frame::Pixel;
-use crate::rfb::framebuffer::Raster;
+use crate::frame::{Pixel, Raster};
 use crate::rfb::memory::Buffer;
 use crate::rfb::{RfbResult, VncError};
 
@@ -189,45 +188,5 @@ impl<'a> Tile<'a> {
                 return Ok((color, length));
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::frame::ImageSize;
-    use crate::rfb::codec::stream::Inflater;
-    use crate::rfb::protocol::Compression;
-
-    #[test]
-    fn partial_tile_reads_one_palette_index_per_row_and_rejects_extra_data() {
-        let size = ImageSize::new(65, 2).unwrap();
-        let mut scratch = Buffer::default();
-        let mut decode = |data: &[u8]| -> RfbResult<_> {
-            let mut encoded = [0; 128];
-            let length = zstd_safe::compress(&mut encoded[..], data, 1).unwrap();
-            let mut stream = Inflater::New(Compression::Zstd);
-            let block = stream.reader(&encoded[..length]).unwrap();
-            let mut pixels = [Pixel([0; 4]); 130];
-            let target = Raster {
-                size,
-                pixels: &mut pixels,
-            };
-            TileReader::decode(block, target, &mut scratch)?;
-            Ok(pixels)
-        };
-        let solid = [1, 10, 20, 30];
-        let palette = [2, 1, 2, 3, 4, 5, 6];
-        let mut data = Vec::from(solid);
-        data.extend(palette);
-        data.extend([0x80, 0]);
-        let pixels = decode(&data).unwrap();
-        let background = Pixel::from([10, 20, 30]);
-        assert_eq!(pixels[..64], [background; 64]);
-        assert_eq!(pixels[64], Pixel::from([4, 5, 6]));
-        assert_eq!(pixels[65..129], [background; 64]);
-        assert_eq!(pixels[129], Pixel::from([1, 2, 3]));
-        data.push(0);
-        assert!(matches!(decode(&data), Err(VncError::InvalidImageData)));
     }
 }

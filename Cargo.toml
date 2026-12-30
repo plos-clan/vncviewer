@@ -19,12 +19,12 @@ egui = { version = "0.38.1", default-features = false }
 egui-winit = { version = "0.38.1", default-features = false, features = ["clipboard"] }
 emath = { version = "0.38.1", default-features = false }
 flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs", "runtime_detection"] }
-fast_image_resize = { version = "6.2.0", features = ["only_u8x4", "rayon"] }
 keyring-core = "1.1.0"
 h264-reader = "0.10.0"
 memchr = "2.8.4"
 memmap2 = "0.9.12"
 openh264 = "0.9.10"
+rayon = "1.12.0"
 reed-solomon-simd = "3.1.0"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"

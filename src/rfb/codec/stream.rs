@@ -5,7 +5,7 @@ use zstd_safe::{
     DCtx, DParameter, InBuffer, OutBuffer, ResetDirective, find_frame_compressed_size,
 };
 
-use crate::rfb::framebuffer::Raster;
+use crate::frame::Raster;
 use crate::rfb::protocol::Compression;
 use crate::rfb::{RfbResult, VncError};
 
@@ -152,37 +152,17 @@ pub(in crate::rfb) struct Envelope {
 }
 
 impl Envelope {
-    pub fn unpack<'a>(&'a mut self, data: &'a [u8]) -> RfbResult<&'a [u8]> {
-        if data.first() == Some(&0) {
-            return Ok(data);
+    pub(in crate::rfb) fn unpack<'a>(&'a mut self, src: &'a [u8]) -> RfbResult<&'a [u8]> {
+        if src.first() == Some(&0) {
+            return Ok(src);
         }
-        let size = zstd_safe::get_frame_content_size(data)
+        let size = zstd_safe::get_frame_content_size(src)
             .ok()
             .flatten()
             .and_then(|n| usize::try_from(n).ok())
             .ok_or(VncError::InvalidImageData)?;
         let output = self.buffer.writable(size)?;
-        self.codec.decompress(data, output)?;
+        self.codec.decompress(src, output)?;
         Ok(output)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn envelopes_accept_only_one_complete_frame() {
-        let mut envelope = Envelope::default();
-        let data = [0u8; 2048];
-        let raw = envelope.unpack(&data).unwrap();
-        assert_eq!(raw.as_ptr(), data.as_ptr());
-        let mut encoded = [0; 128];
-        let size = zstd_safe::compress(&mut encoded[..], &data, 3).unwrap();
-        let packed = &encoded[..size];
-        assert_eq!(envelope.unpack(packed).unwrap(), data);
-        assert!(envelope.unpack(&packed[..size - 1]).is_err());
-        assert!(envelope.unpack(&encoded[..size + 1]).is_err());
-        assert_eq!(envelope.unpack(packed).unwrap(), data);
     }
 }

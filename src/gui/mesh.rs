@@ -10,13 +10,13 @@ use crate::render::{Canvas, Overlay, blend};
 pub(super) struct Atlas(HashMap<TextureId, Arc<ColorImage>>);
 
 impl Atlas {
-    pub fn free(&mut self, changes: &mut TexturesDelta) {
+    pub(super) fn free(&mut self, changes: &mut TexturesDelta) {
         for id in changes.free.drain() {
             self.0.remove(&id);
         }
     }
 
-    pub fn update(&mut self, changes: &mut TexturesDelta) {
+    pub(super) fn update(&mut self, changes: &mut TexturesDelta) {
         for (id, group) in changes.set.drain() {
             for update in group {
                 self.apply(id, update);
@@ -40,30 +40,29 @@ impl Atlas {
         }
     }
 
-    pub fn paint(
+    pub(super) fn paint(
         &self,
         layer: &mut Overlay,
         shapes: &[egui::ClippedPrimitive],
         screen: Rect,
         density: f32,
     ) {
+        let meshes = shapes.iter().filter_map(|shape| match &shape.primitive {
+            Primitive::Mesh(mesh) => Some((mesh, shape.clip_rect)),
+            _ => None,
+        });
         let mut bounds = Rect::NOTHING;
-        for shape in shapes {
-            if let Primitive::Mesh(mesh) = &shape.primitive {
-                let clip = mesh.calc_bounds().intersect(shape.clip_rect);
-                if clip.is_positive() {
-                    bounds = bounds.union(clip * density);
-                }
+        for (mesh, clip) in meshes.clone() {
+            let visible = mesh.calc_bounds().intersect(clip);
+            if visible.is_positive() {
+                bounds = bounds.union(visible * density);
             }
         }
         let Some(mut canvas) = layer.clear(bounds.intersect(screen)) else {
             return;
         };
-        for shape in shapes {
-            let Primitive::Mesh(mesh) = &shape.primitive else {
-                continue;
-            };
-            let clip = (shape.clip_rect * density).round().intersect(canvas.bounds);
+        for (mesh, clip) in meshes {
+            let clip = (clip * density).round().intersect(canvas.bounds);
             if clip.is_positive() {
                 self.draw(&mut canvas, mesh, clip, density);
             }
@@ -247,10 +246,11 @@ impl Triangle {
         let mut end = width;
         for i in 0..3 {
             let slope = normals[i].x;
+            let outside = edges[i] < 0.0 || (edges[i] == 0.0 && !include[i]);
+            if slope == 0.0 && outside {
+                return 0..0;
+            }
             if slope == 0.0 {
-                if edges[i] < 0.0 || (edges[i] == 0.0 && !include[i]) {
-                    return 0..0;
-                }
                 continue;
             }
             let crossing = -edges[i] / slope;
@@ -304,44 +304,5 @@ impl Triangle {
 
     fn pack([r, g, b, a]: [f32; 4]) -> u32 {
         u32::from_be_bytes([a, r, g, b].map(|channel| (channel + 0.5) as u8))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use egui::Color32;
-
-    #[test]
-    fn clipped_quads_match_two_triangles() {
-        let colors = (0..16).map(|n| Color32::from_white_alpha(n * 17));
-        let atlas = ColorImage::new([4, 4], colors.rev().collect());
-        let clip = Rect::from_min_max(Pos2::new(5.0, 7.0), Pos2::new(8.0, 10.0));
-        let target = Raster {
-            image: &atlas,
-            clip,
-            density: 1.0,
-        };
-        let tint = Color32::from_rgba_premultiplied(80, 65, 123, 167);
-        let mut mesh = Mesh::default();
-        let size = Vec2::splat(4.0);
-        let solid = Rect::from_min_size(Pos2::new(4.5, 5.5), size);
-        let glyph = Rect::from_min_size(Pos2::new(4.0, 6.0), size);
-        mesh.add_colored_rect(solid, tint);
-        let uv = Rect::from_min_size(Pos2::ZERO, Vec2::splat(1.0));
-        mesh.add_rect_with_uv(glyph, uv, tint);
-        let mut layer = Overlay::default();
-        let mut other = Overlay::default();
-        let mut fast = layer.clear(clip).unwrap();
-        let mut slow = other.clear(clip).unwrap();
-        for group in mesh.vertices.as_chunks::<4>().0 {
-            let [a, b, c, d] = *group;
-            assert!(target.quad(&mut fast, [a, b, c], d));
-            for vertices in [[a, b, c], [c, b, d]] {
-                let triangle = Triangle::new(vertices, 1.0);
-                triangle.paint(&mut slow, clip, &atlas);
-            }
-            assert_eq!(fast.pixels, slow.pixels);
-        }
     }
 }

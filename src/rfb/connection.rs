@@ -5,7 +5,6 @@ use std::time::{Duration, Instant};
 use super::auth::Greeting;
 use super::codec::{Codecs, Envelope, Path};
 use super::datagram::{Channel, Order, Position, Receipt, Update};
-use super::display::Updates;
 use super::framebuffer::Framebuffer;
 use super::input::InputReceiver;
 use super::memory::{BUFFER_BYTES, Buffer, PayloadRead, ReadAhead};
@@ -100,7 +99,10 @@ pub(crate) struct ConnectionRequest {
 }
 
 impl ConnectionRequest {
-    pub fn open(mut self, repaint: impl Fn() + Send + Sync + 'static) -> Connection {
+    pub(crate) fn open<F>(mut self, repaint: F) -> Connection
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
         let display = Display::new(Arc::new(repaint));
         let prepared = self.target.prepared.take();
         Connection::spawn(Arc::new(self), display, prepared)
@@ -146,14 +148,13 @@ impl ConnectionRequest {
         };
         let (cancel, stopped) = oneshot::channel::<()>();
         let runtime = tokio::runtime::Handle::current();
-        let receiving = tokio::task::spawn_blocking(move || {
-            runtime.block_on(async {
-                tokio::select! {
-                    _ = stopped => Ok(()),
-                    result = decoder.receive(writer.as_ref()) => result,
-                }
-            })
-        });
+        let receive = async move {
+            tokio::select! {
+                _ = stopped => Ok(()),
+                result = decoder.receive(writer.as_ref()) => result,
+            }
+        };
+        let receiving = tokio::task::spawn_blocking(move || runtime.block_on(receive));
         tokio::select! {
             result = receiving => result?,
             result = sending => {
@@ -166,9 +167,15 @@ impl ConnectionRequest {
 
 pub(crate) struct Connection {
     pub(crate) input: Input,
-    display: Arc<Display>,
+    pub(crate) display: Arc<Display>,
     request: Arc<ConnectionRequest>,
     _worker: AbortOnDropHandle<()>,
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.input.finish();
+    }
 }
 
 impl Connection {
@@ -201,23 +208,9 @@ impl Connection {
         }
     }
 
-    pub(crate) fn set_visible(&mut self, visible: bool) {
-        if self.display.set_visible(visible).is_err() {
-            self.reopen();
-        }
-    }
-
-    fn reopen(&mut self) {
+    pub(crate) fn reopen(&mut self) {
         tracing::info!("Opening a fresh VNC session after background suspension");
         *self = Self::spawn(self.request.clone(), self.display.restart(), None);
-    }
-
-    pub(crate) fn take(&mut self) -> Updates {
-        if let Ok(updates) = self.display.take() {
-            return updates;
-        }
-        self.reopen();
-        self.display.take().unwrap_or_default()
     }
 }
 
@@ -250,7 +243,7 @@ impl Decoder {
                 first,
                 count,
             } => self.replay(epoch, first, count).await?,
-            Datagram(offer) => self.channel.open(&offer, writer).await?,
+            Datagram(offer) => self.channel.negotiate(&offer, writer).await?,
             EndOfContinuousUpdates => self.display.end_continuous(self.frame.size),
             ServerCutText(text) => self.display.clipboard(text),
             Fence(fence) => self.respond(fence, writer).await?,
@@ -321,7 +314,7 @@ impl Decoder {
         if !matches!(self.channel, Channel::Connected { .. }) {
             return Err(VncError::WrongServerMessage);
         }
-        let range = self.position.replay(epoch, first, count)?;
+        let range = self.position.replay_range(epoch, first, count)?;
         let decoded = self.position.decoded;
         let mut buffer = Buffer::default();
         let mut remaining = BUFFER_BYTES;
