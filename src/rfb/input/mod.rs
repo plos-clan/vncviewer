@@ -357,8 +357,8 @@ pub(super) struct InputReceiver {
 impl InputReceiver {
     pub(super) async fn write_to<W: AsyncWrite + Unpin>(
         mut self,
-        writer: Arc<tokio::sync::Mutex<BufWriter<W>>>,
-        updates: Arc<impl UpdateSource>,
+        writer: &tokio::sync::Mutex<BufWriter<W>>,
+        updates: &impl UpdateSource,
     ) -> RfbResult<()> {
         let mut receipts = self.queue.receipts.subscribe();
         loop {
@@ -370,7 +370,7 @@ impl InputReceiver {
             };
             match packet {
                 Some(packet) => writer.send(&packet).await?,
-                None => self.send_batch(&writer).await?,
+                None => self.send_batch(writer).await?,
             }
         }
     }

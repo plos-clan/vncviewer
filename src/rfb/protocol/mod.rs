@@ -35,8 +35,13 @@ impl<W: AsyncWrite + Unpin> PacketSink for Mutex<W> {
 
 fn image_size(width: u16, height: u16) -> RfbResult<ImageSize> {
     let size = ImageSize::new(width, height).ok_or(VncError::InvalidImageData)?;
-    if size.area() > BUFFER_BYTES / size_of::<Pixel>() {
-        return Err(VncError::ResourceLimit);
+    let limit = BUFFER_BYTES / size_of::<Pixel>();
+    if size.area() > limit {
+        return Err(VncError::ImageSize {
+            width,
+            height,
+            limit,
+        });
     }
     Ok(size)
 }

@@ -133,20 +133,19 @@ impl AddressBook {
         self.profiles.iter().map(Profile::caption)
     }
 
-    pub(super) fn select(&mut self, index: Option<usize>) -> bool {
+    pub(super) fn select(&mut self, index: Option<usize>) {
         if index == self.selected {
-            return false;
+            return;
         }
         if let Some(i) = index {
             let Some(entry) = self.profiles.get(i) else {
-                return false;
+                return;
             };
             self.current.clone_from(entry);
         } else {
             self.current.name.clear();
         }
         self.selected = index;
-        true
     }
 
     pub(super) fn delete(&mut self) {

@@ -8,6 +8,7 @@ use smallvec::SmallVec;
 use super::{Order, Position, RETRY, Update};
 use crate::rfb::memory::BUFFER_BYTES;
 use crate::rfb::protocol::{BODY, REPORT_BYTES};
+use crate::rfb::{RfbResult, VncError};
 
 const FRAGMENT: usize = BODY - 26;
 
@@ -76,13 +77,17 @@ struct Block {
 }
 
 impl Block {
-    fn new(id: u64, layout: Layout, mut shards: Vec<u8>) -> Self {
+    fn new(id: u64, layout: Layout, mut shards: Vec<u8>) -> RfbResult<Self> {
         let now = Instant::now();
         let parts = layout.count + layout.parity;
         shards.clear();
-        shards.reserve(layout.allocation());
-        let received = SmallVec::from_elem(false, parts);
-        Self {
+        shards.try_reserve_exact(layout.allocation())?;
+        let mut received = SmallVec::new();
+        received
+            .try_reserve_exact(parts)
+            .map_err(|_| VncError::Fragments(parts))?;
+        received.resize(parts, false);
+        Ok(Self {
             id,
             layout,
             shards,
@@ -91,7 +96,11 @@ impl Block {
             first: (0, now),
             last: 0,
             updated: now,
-        }
+        })
+    }
+
+    fn storage(&self) -> usize {
+        size_of::<Self>() + self.shards.capacity() + self.received.len()
     }
 
     fn insert(&mut self, index: usize, data: &[u8]) {
@@ -129,7 +138,7 @@ impl Block {
         let (first, started) = self.first;
         let elapsed = self.updated - started;
         let intervals = self.last.saturating_sub(first);
-        if elapsed < RETRY || self.total < 4 || intervals < self.total - 1 {
+        if elapsed < RETRY * 2 || self.total < 8 || intervals < self.total - 1 {
             return 8;
         }
         let spacing = elapsed / intervals as u32;
@@ -159,7 +168,7 @@ impl Block {
             parity,
             ..
         } = self.layout;
-        if self.received[..count].iter().all(|&v| v) {
+        if !self.received[count..].contains(&true) {
             return Ok(());
         }
         let decoder = match fec {
@@ -183,7 +192,6 @@ impl Block {
             let start = index * width;
             self.shards[start..start + width].copy_from_slice(data);
         }
-        self.received[..count].fill(true);
         Ok(())
     }
 }
@@ -196,71 +204,92 @@ pub(super) struct Assembly {
     decoder: Option<ReedSolomonDecoder>,
     epoch: u64,
     delivered: u64,
+    submitted: u64,
     pub(super) latest: u64,
     pub(super) broken: bool,
 }
 
 impl Assembly {
-    pub(super) fn receive(&mut self, mut data: &[u8]) {
+    pub(super) fn receive(&mut self, mut data: &[u8]) -> RfbResult<()> {
         let Some((id, index, layout)) = Layout::read(&mut data) else {
-            return;
+            return Ok(());
         };
         if layout.epoch < self.epoch || id <= self.delivered {
-            return;
+            return Ok(());
         }
-        let independent = layout.order == Order::Independent;
-        if self.broken && !independent {
-            return;
+        match layout.order {
+            Order::Independent if self.broken || id > self.delivered + 1 => {
+                let before = self.blocks.partition_point(|block| block.id < id);
+                for old in self.blocks.drain(..before) {
+                    self.memory -= old.storage();
+                }
+                self.delivered = id - 1;
+                self.broken = false;
+            }
+            _ if self.broken => return Ok(()),
+            _ => {}
         }
         self.latest = self.latest.max(id);
-        let Some(at) = self.position(id, layout) else {
-            self.reset();
-            return;
-        };
+        let at = self.position(id, layout).inspect_err(|error| {
+            tracing::error!(epoch = layout.epoch, id, index, %error, "UDP assembly");
+        })?;
         let block = &mut self.blocks[at];
-        if block.layout != layout {
-            return;
+        if block.layout == layout {
+            block.insert(index, data);
         }
-        block.insert(index, data);
-        if !independent || id == self.delivered + 1 && !self.broken {
-            return;
-        }
-        for old in self.blocks.drain(..at) {
-            self.memory -= old.layout.allocation();
-        }
-        self.delivered = id - 1;
-        self.broken = false;
+        Ok(())
     }
 
-    fn position(&mut self, id: u64, layout: Layout) -> Option<usize> {
+    fn position(&mut self, id: u64, layout: Layout) -> RfbResult<usize> {
         let slot = self.blocks.binary_search_by_key(&id, |block| block.id);
         let at = match slot {
-            Ok(at) => return Some(at),
+            Ok(at) => return Ok(at),
             Err(at) => at,
         };
-        let bytes = layout.allocation();
-        if bytes > BUFFER_BYTES - self.memory {
-            return None;
+        let payload = layout.allocation();
+        let metadata = size_of::<Block>() + layout.count + layout.parity;
+        let room = BUFFER_BYTES.saturating_sub(self.memory + metadata);
+        if payload > room {
+            return Err(VncError::Assembly {
+                used: self.memory,
+                payload,
+                room,
+            });
         }
-        let block = Block::new(id, layout, std::mem::take(&mut self.spare));
+        let spare = std::mem::take(&mut self.spare);
+        let shards = if spare.capacity() <= room {
+            spare
+        } else {
+            Vec::new()
+        };
+        self.blocks.try_reserve(1)?;
+        let block = Block::new(id, layout, shards)?;
+        self.memory += block.storage();
         self.blocks.insert(at, block);
-        self.memory += bytes;
-        Some(at)
+        Ok(at)
     }
 
     pub(super) fn advance(&mut self, position: Position) {
         self.epoch = position.epoch;
         self.delivered = self.delivered.max(position.decoded);
-        self.blocks.retain(|b| b.layout.epoch >= self.epoch);
-        self.memory = self.blocks.iter().map(|b| b.layout.allocation()).sum();
+        self.submitted = position.decoded;
+        self.blocks.retain(|block| {
+            let keep = block.layout.epoch >= self.epoch && block.id > self.delivered;
+            if !keep {
+                self.memory -= block.storage();
+            }
+            keep
+        });
         self.latest = self.blocks.back().map_or(0, |b| b.id);
         self.broken = false;
     }
 
     pub(super) fn reset(&mut self) {
-        self.blocks.clear();
-        self.memory = 0;
+        for block in self.blocks.drain(..) {
+            self.memory -= block.storage();
+        }
         self.delivered = self.delivered.max(self.latest);
+        self.submitted = 0;
         self.broken = true;
     }
 
@@ -298,7 +327,8 @@ impl Assembly {
             update.order = Order::Sequential;
         }
         self.delivered = block.id;
-        self.memory -= layout.allocation();
+        self.submitted = block.id;
+        self.memory -= block.storage();
         self.blocks.pop_front();
         Ok(update)
     }
@@ -308,25 +338,39 @@ impl Assembly {
             let Ok(slot) = updates.try_reserve() else {
                 return;
             };
-            let Ok(update) = self.extract(at) else {
-                self.reset();
-                return;
-            };
-            slot.send(update);
+            match self.extract(at) {
+                Ok(update) => slot.send(update),
+                Err(error) => {
+                    let block = &self.blocks[at];
+                    let sequence = block.id;
+                    let epoch = block.layout.epoch;
+                    tracing::warn!(epoch, sequence, %error, "UDP fragment recovery");
+                    self.reset();
+                    return;
+                }
+            }
         }
     }
 
     pub(super) fn recycle(&mut self, update: Update) {
-        if update.data.capacity() > self.spare.capacity() {
+        let bytes = update.data.capacity();
+        self.memory -= bytes;
+        if bytes > self.spare.capacity() && bytes <= BUFFER_BYTES - self.memory {
             self.spare = update.data;
         }
     }
 
-    pub(super) fn report(&self, mut buf: &mut [u8]) -> usize {
+    pub(super) fn report(&self, decoded: u64, mut buf: &mut [u8]) -> usize {
         if self.broken {
             buf.put_u64(u64::MAX);
             buf.put_u64(self.delivered);
             return 16;
+        }
+        if self.submitted > decoded {
+            buf.put_u64(0);
+            buf.put_u64(self.submitted);
+            buf.put_u32(0);
+            return REPORT_BYTES;
         }
         let wanted = self.delivered + 1;
         if let Some(first) = self.blocks.front().filter(|b| b.id == wanted) {

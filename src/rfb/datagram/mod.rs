@@ -1,5 +1,6 @@
 mod assembly;
 
+use std::convert::Infallible;
 use std::io::{self, Result};
 use std::net::SocketAddr;
 use std::ops::Range;
@@ -32,7 +33,7 @@ pub(super) enum Order {
     Delivered,
 }
 
-#[derive(Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy)]
 pub(super) struct Position {
     pub(super) epoch: u64,
     pub(super) decoded: u64,
@@ -50,7 +51,7 @@ impl Position {
         }
         let end = first_sequence
             .checked_add(u64::from(count))
-            .ok_or(VncError::ResourceLimit)?;
+            .ok_or(VncError::InvalidImageData)?;
         if first_sequence > self.decoded.saturating_add(1) || end <= self.decoded {
             return Err(VncError::InvalidImageData);
         }
@@ -63,14 +64,14 @@ pub(super) struct Update {
     pub(super) epoch: u64,
     pub(super) order: Order,
     pub(super) data: Vec<u8>,
-    received: Instant,
-    span: Duration,
+    pub(super) received: Instant,
+    pub(super) span: Duration,
 }
 
 pub(super) enum Receipt {
     Fence(u64),
     Frame(Update, Position),
-    Reset,
+    Reset(Update),
     Desktop(Position),
 }
 
@@ -82,16 +83,19 @@ pub(super) enum Channel {
     Connected {
         updates: mpsc::Receiver<Update>,
         receipts: mpsc::Sender<Receipt>,
-        _task: AbortOnDropHandle<()>,
+        task: AbortOnDropHandle<RfbResult<Infallible>>,
     },
 }
 
 impl Channel {
-    pub(super) async fn receive(&mut self) -> Option<Update> {
-        match self {
-            Self::Pending { .. } => std::future::pending().await,
-            Self::Connected { updates, .. } => updates.recv().await,
+    pub(super) async fn receive(&mut self) -> RfbResult<Update> {
+        let Self::Connected { updates, task, .. } = self else {
+            return std::future::pending().await;
+        };
+        if let Some(update) = updates.recv().await {
+            return Ok(update);
         }
+        match task.await?? {}
     }
 
     pub(super) async fn negotiate(
@@ -118,7 +122,7 @@ impl Channel {
         *self = Self::Connected {
             updates,
             receipts,
-            _task: AbortOnDropHandle::new(tokio::spawn(task)),
+            task: AbortOnDropHandle::new(tokio::spawn(task)),
         };
         Ok(())
     }
@@ -174,6 +178,11 @@ enum Path {
     Active([u8; 8]),
 }
 
+enum Report {
+    Progress,
+    Pending,
+}
+
 struct Link {
     socket: UdpSocket,
     cipher: StatelessTransportState,
@@ -188,7 +197,6 @@ struct Link {
     path: Path,
     heartbeat: Instant,
     retry: Option<Instant>,
-    repeat: u8,
 }
 
 impl Link {
@@ -226,7 +234,6 @@ impl Link {
             path: Path::Searching,
             heartbeat: Instant::now(),
             retry: None,
-            repeat: 0,
         })
     }
 
@@ -235,7 +242,7 @@ impl Link {
         inputs: Arc<InputQueue>,
         updates: mpsc::Sender<Update>,
         mut receipts: mpsc::Receiver<Receipt>,
-    ) {
+    ) -> RfbResult<Infallible> {
         let mut packet = [0; MTU + 1];
         let mut tick = Instant::now();
         loop {
@@ -250,7 +257,7 @@ impl Link {
                 _ = inputs.datagram.notified() => tick = self.input(&inputs),
                 Some(ack) = receipts.recv() => self.receipt(ack, &inputs, &mut tick),
                 _ = tokio::time::sleep_until(due.into()) => tick = self.tick(&inputs),
-                Ok(n @ 33..=MTU) = incoming => self.receive(&packet[..n], &inputs),
+                Ok(n @ 33..=MTU) = incoming => self.receive(&packet[..n], &inputs)?,
             }
             self.frames.release(&updates);
         }
@@ -258,12 +265,12 @@ impl Link {
 
     fn input(&mut self, inputs: &InputQueue) -> Instant {
         let now = Instant::now();
-        self.retry = self.report(inputs).then_some(now);
+        self.retry = self.report(inputs, Report::Pending).then_some(now);
         now + INPUT_RETRY
     }
 
     fn needs_report(&self) -> bool {
-        self.frames.broken || self.decoded < self.frames.latest || self.repeat > 0
+        self.frames.broken || self.decoded < self.frames.latest
     }
 
     fn tick(&mut self, inputs: &InputQueue) -> Instant {
@@ -275,12 +282,11 @@ impl Link {
         if now >= self.heartbeat || probe {
             self.hello();
         }
-        self.retry = if sending && self.report(inputs) {
+        self.retry = if sending && self.report(inputs, Report::Pending) {
             pending
         } else {
             None
         };
-        self.repeat = self.repeat.saturating_sub(1);
         let elapsed = self.retry.map_or(RETRY, |start| now - start);
         now + elapsed.clamp(INPUT_RETRY, RETRY)
     }
@@ -312,17 +318,17 @@ impl Link {
         self.heartbeat = Instant::now() + interval;
     }
 
-    fn receive(&mut self, mut packet: &[u8], inputs: &InputQueue) {
+    fn receive(&mut self, mut packet: &[u8], inputs: &InputQueue) -> RfbResult<()> {
         if packet.get_u64() != self.id {
-            return;
+            return Ok(());
         }
         let nonce = packet.get_u64();
         let mut buf = [0; BODY];
         let Ok(n) = self.cipher.read_message(nonce, packet, &mut buf) else {
-            return;
+            return Ok(());
         };
         if n == 0 || !self.window.accept(nonce) {
-            return;
+            return Ok(());
         }
         let data = &buf[1..n];
         match buf[0] {
@@ -331,9 +337,10 @@ impl Link {
                 self.hello();
             }
             1 if data.len() == 24 => self.confirm(data, inputs),
-            2 => self.frames.receive(data),
+            2 => self.frames.receive(data)?,
             _ => {}
         }
+        Ok(())
     }
 
     fn confirm(&mut self, mut data: &[u8], inputs: &InputQueue) {
@@ -342,7 +349,7 @@ impl Link {
         if let Path::Probing(token) = self.path {
             self.path = Path::Active(token);
             self.heartbeat = Instant::now() + HEARTBEAT;
-            self.report(inputs);
+            self.report(inputs, Report::Pending);
         }
     }
 
@@ -350,46 +357,38 @@ impl Link {
         if self.retry.is_none() {
             *tick = Instant::now() + RETRY;
         }
-        let sequence = match receipt {
-            Receipt::Frame(update, position) if position.decoded > self.decoded => {
-                self.decoded = position.decoded;
-                self.received_at = update.received;
-                self.span = update.span;
-                self.repeat = 2;
-                self.frames.recycle(update);
-                Some(self.decoded)
-            }
-            Receipt::Frame(update, _) => {
-                self.frames.recycle(update);
-                None
-            }
+        match receipt {
             Receipt::Desktop(position) => {
                 self.frames.advance(position);
                 self.decoded = position.decoded;
-                self.repeat = 0;
                 return;
             }
-            Receipt::Fence(end) => {
-                self.fence = end;
-                self.repeat = 8;
-                None
-            }
-            Receipt::Reset => {
+            Receipt::Fence(end) => self.fence = end,
+            Receipt::Reset(update) => {
+                self.frames.recycle(update);
                 self.frames.reset();
-                None
             }
-        };
-        self.report(inputs);
-        if let Some(sequence) = sequence {
-            let receipt = UpdateCommand::Receipt {
-                sequence,
-                loss: self.window.loss(),
-            };
-            inputs.receipts.send_replace(receipt.packet());
+            Receipt::Frame(update, position) => {
+                if position.decoded <= self.decoded {
+                    self.frames.recycle(update);
+                    self.report(inputs, Report::Pending);
+                    return;
+                }
+                self.decoded = position.decoded;
+                self.received_at = update.received;
+                self.span = update.span;
+                self.frames.recycle(update);
+                let receipt = UpdateCommand::Receipt {
+                    sequence: self.decoded,
+                    loss: self.window.loss(),
+                };
+                inputs.receipts.send_replace(receipt.packet());
+            }
         }
+        self.report(inputs, Report::Progress);
     }
 
-    fn report(&mut self, inputs: &InputQueue) -> bool {
+    fn report(&mut self, inputs: &InputQueue, reason: Report) -> bool {
         if matches!(self.path, Path::Searching) {
             return false;
         }
@@ -397,7 +396,7 @@ impl Link {
         let (header, payload) = packet.split_at_mut(STATUS_BYTES);
         let input = payload.first_chunk_mut::<INPUT_BYTES>().unwrap();
         let n = inputs.packet(input);
-        if n == 0 && !self.needs_report() {
+        if n == 0 && matches!(reason, Report::Pending) && !self.needs_report() {
             return false;
         }
         let delay = self.received_at.elapsed().as_micros().min(u32::MAX.into());
@@ -410,7 +409,7 @@ impl Link {
         let loss = self.window.loss();
         out.put_u8(loss);
         out.put_u16(n as u16);
-        let report = self.frames.report(&mut payload[n..]);
+        let report = self.frames.report(self.decoded, &mut payload[n..]);
         let size = STATUS_BYTES + n + report;
         let data = &packet[..size];
         self.send(data);

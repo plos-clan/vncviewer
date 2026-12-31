@@ -105,6 +105,9 @@ impl EventHandler for Stage {
     }
 
     fn input(&mut self, window: &Window, event: &WindowEvent) {
+        if matches!(event, WindowEvent::Focused(false)) {
+            self.form.pressed = None;
+        }
         let route = self.session.as_mut().map(|s| s.input(window, event));
         match route.unwrap_or(Route::Local) {
             Route::Desktop => return,
@@ -135,7 +138,7 @@ impl EventHandler for Stage {
         if let Some(session) = &mut self.session {
             session.set_visible(visible);
         } else if !visible {
-            self.form.target = None;
+            self.form.pressed = None;
         }
     }
 }

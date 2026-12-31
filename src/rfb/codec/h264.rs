@@ -35,8 +35,9 @@ impl Color {
             FrameMbsFlags::Fields { .. } => 2,
         };
         let blocks = columns.saturating_mul(rows * fields);
-        if blocks > (BUFFER_BYTES / (16 * 16 * size_of::<Pixel>())) as u64 {
-            return Err(VncError::ResourceLimit);
+        let limit = (BUFFER_BYTES / (16 * 16 * size_of::<Pixel>())) as u64;
+        if blocks > limit {
+            return Err(VncError::VideoSize { blocks, limit });
         }
         let id = usize::from(sps.id().id());
         let signal = sps

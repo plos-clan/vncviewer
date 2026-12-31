@@ -41,27 +41,32 @@ impl From<ImageSize> for Rect {
 }
 
 impl Rect {
-    pub(crate) fn intersect(self, other: Self) -> Option<Self> {
+    pub(crate) fn subtract(self, other: Self) -> Option<impl Iterator<Item = Self>> {
         let [x, y] = self.origin;
         let [left, top] = other.origin;
         let [w, h] = self.size.0.map(NonZeroU16::get);
         let [width, height] = other.size.0.map(NonZeroU16::get);
-        let origin = [x.max(left), y.max(top)];
         let right = (x + w).min(left + width);
         let bottom = (y + h).min(top + height);
-        let size = ImageSize::new(
-            right.checked_sub(origin[0])?,
-            bottom.checked_sub(origin[1])?,
-        )?;
-        Some(Self { origin, size })
-    }
-
-    pub(crate) fn relative_to(self, parent: Self) -> Self {
-        let origin = std::array::from_fn(|i| self.origin[i] - parent.origin[i]);
-        Self {
-            origin,
-            size: self.size,
+        let left = x.max(left);
+        let top = y.max(top);
+        if left >= right || top >= bottom {
+            return None;
         }
+        let height = bottom - top;
+        let regions = [
+            (x, y, w, top - y),
+            (x, bottom, w, y + h - bottom),
+            (x, top, left - x, height),
+            (right, top, x + w - right, height),
+        ];
+        Some(regions.into_iter().filter_map(|(x, y, w, h)| {
+            let size = ImageSize::new(w, h)?;
+            Some(Self {
+                origin: [x, y],
+                size,
+            })
+        }))
     }
 
     pub(crate) fn offset(self, stride: usize) -> usize {

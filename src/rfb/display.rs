@@ -3,10 +3,9 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::Notify;
 
-use super::RfbResult;
-use super::framebuffer::Framebuffer;
 use super::input::UpdateSource;
 use super::protocol::{FrameRequest, UpdateCommand};
+use super::timing::{Stages, Timeline};
 use crate::frame::{Frame, ImageSize};
 
 const SESSION_RETENTION: Duration = Duration::from_secs(60);
@@ -38,6 +37,7 @@ struct Presentation {
     request: Option<FrameRequest>,
     subscription: Subscription,
     queued_at: Option<Instant>,
+    timeline: Timeline,
 }
 
 impl Presentation {
@@ -47,6 +47,17 @@ impl Presentation {
 
     fn waiting(&self, timeout: Duration) -> bool {
         self.queued_at.is_some_and(|at| at.elapsed() >= timeout)
+    }
+
+    fn enqueue(&mut self, mut frame: Frame) -> Option<Frame> {
+        if let Some(last) = &self.updates.frame
+            && last.size == frame.size
+        {
+            for &rect in &last.damage.regions {
+                frame.damage.add(rect);
+            }
+        }
+        self.updates.frame.replace(frame)
     }
 
     fn next_command(&mut self) -> Option<UpdateCommand> {
@@ -123,8 +134,10 @@ impl Display {
         }
         let ready = state.can_present() && state.queued_at.is_some();
         let wake = ready && state.request.is_some();
+        let slow = ready && state.waiting(PRESENTATION_TIMEOUT);
         if ready {
             state.queued_at = None;
+            state.timeline.present();
         }
         let updates = Updates {
             frame: state.updates.frame.as_mut().map(Frame::snapshot),
@@ -135,30 +148,24 @@ impl Display {
         if wake {
             self.ready.notify_one();
         }
+        if slow {
+            self.report();
+        }
         Ok(updates)
     }
 
-    pub(super) fn commit(&self, desktop: &mut Framebuffer) -> RfbResult<()> {
-        let Some(mut frame) = desktop.finish()? else {
-            return Ok(());
-        };
+    pub(super) fn commit(&self, ready: Option<Frame>, timings: Stages) {
         let mut state = self.presentation.lock().unwrap();
-        let previous = state.updates.frame.take();
-        if let Some(last) = &previous
-            && last.size == frame.size
-        {
-            for &rect in &last.damage.regions {
-                frame.damage.add(rect);
-            }
-        }
-        state.updates.frame = Some(frame);
-        let first = state.queued_at.is_none();
+        let queued = ready.as_ref().map(|_| Instant::now());
+        let previous = ready.and_then(|frame| state.enqueue(frame));
+        let first = queued.is_some() && state.queued_at.is_none();
         if first {
-            state.queued_at = Some(Instant::now());
+            state.queued_at = queued;
         }
         let repaint = first && state.can_present();
         let active = matches!(state.subscription, Subscription::Active(_));
-        let pause = active && !first && state.waiting(PRESENTATION_TIMEOUT);
+        let pause = active && state.waiting(PRESENTATION_TIMEOUT);
+        let latency = state.timeline.record(timings, queued);
         drop(state);
         drop(previous);
         if pause {
@@ -167,7 +174,16 @@ impl Display {
         if repaint {
             (self.repaint)();
         }
-        Ok(())
+        if latency >= PRESENTATION_TIMEOUT {
+            self.report();
+        }
+    }
+
+    fn report(&self) {
+        let snapshot = self.presentation.lock().unwrap().timeline.snapshot();
+        if let Some(recent) = snapshot {
+            tracing::warn!(?recent, "VNC frame timings");
+        }
     }
 
     pub(super) fn end_continuous(&self, size: ImageSize) {
@@ -206,6 +222,7 @@ impl Display {
         state.updates.error = Some(error);
         drop(state);
         (self.repaint)();
+        self.report();
     }
 
     pub(super) fn schedule(&self, request: FrameRequest) {

@@ -3,12 +3,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::auth::Greeting;
-use super::codec::{Codecs, Envelope, Path};
+use super::codec::{Codecs, Path};
 use super::datagram::{Channel, Order, Position, Receipt, Update};
 use super::framebuffer::Framebuffer;
 use super::input::InputReceiver;
 use super::memory::{BUFFER_BYTES, Buffer, PayloadRead, ReadAhead};
 use super::protocol::{PacketSink, PictureMode, ServerMsg};
+use super::timing::Route;
 use super::{Credentials, Display, Input, RfbResult, VncError};
 use tokio::io::{AsyncReadExt, BufWriter};
 use tokio::sync::{Mutex, oneshot};
@@ -58,25 +59,19 @@ impl Target {
         self.address.as_ref() == address && self.port == port
     }
 
-    pub(crate) fn prepare(&mut self) {
-        if self
-            .prepared
-            .as_ref()
-            .is_some_and(|slot| !slot.claim.is_closed())
-        {
-            return;
-        }
+    pub(crate) fn preconnect(address: &str, port: NonZeroU16) -> Self {
+        let mut target = Self::new(address, port);
         let (claim, claimed) = oneshot::channel();
-        let warm = Prepared::wait(self.address.clone(), self.port.get(), claimed);
-        tracing::debug!("Starting RFB negotiation before authentication");
+        let warm = Prepared::wait(target.address.clone(), port.get(), claimed);
         let greeting = tokio::spawn(async move {
             let limit = Duration::from_secs(10);
             tokio::time::timeout(limit, warm).await.ok().flatten()
         });
-        self.prepared = Some(Prepared {
+        target.prepared = Some(Prepared {
             claim,
             greeting: AbortOnDropHandle::new(greeting),
         });
+        target
     }
 
     async fn connect(&self, prepared: Option<Prepared>) -> RfbResult<Greeting> {
@@ -134,19 +129,17 @@ impl ConnectionRequest {
         );
         let (reader, writer) = tokio::io::split(stream);
         let writer = Arc::new(Mutex::new(BufWriter::new(writer)));
-        let outgoing = input.write_to(writer.clone(), display.clone());
-        let sending = AbortOnDropHandle::new(tokio::spawn(outgoing));
-
+        let outbound = writer.clone();
         let mut decoder = Decoder {
             reader: ReadAhead::start(reader),
             codecs: Codecs::default(),
-            envelope: Envelope::default(),
+            envelope: Buffer::default(),
             frame: Framebuffer::new(screen),
             display: display.clone(),
             channel,
             position: Position::default(),
         };
-        let (cancel, stopped) = oneshot::channel::<()>();
+        let (_cancel, stopped) = oneshot::channel::<()>();
         let runtime = tokio::runtime::Handle::current();
         let receive = async move {
             tokio::select! {
@@ -157,10 +150,7 @@ impl ConnectionRequest {
         let receiving = tokio::task::spawn_blocking(move || runtime.block_on(receive));
         tokio::select! {
             result = receiving => result?,
-            result = sending => {
-                drop(cancel);
-                result?
-            }
+            result = input.write_to(&outbound, display.as_ref()) => result,
         }
     }
 }
@@ -217,7 +207,7 @@ impl Connection {
 struct Decoder {
     reader: ReadAhead,
     codecs: Codecs,
-    envelope: Envelope,
+    envelope: Buffer,
     frame: Framebuffer,
     display: Arc<Display>,
     channel: Channel,
@@ -229,7 +219,7 @@ impl Decoder {
         loop {
             tokio::select! {
                 tag = self.reader.read_u8() => self.dispatch(tag?, writer).await?,
-                Some(update) = self.channel.receive() => self.apply(update).await?,
+                update = self.channel.receive() => self.apply(update?).await?,
             }
         }
     }
@@ -237,12 +227,21 @@ impl Decoder {
     async fn dispatch(&mut self, tag: u8, writer: &impl PacketSink) -> RfbResult<()> {
         use ServerMsg::*;
         match ServerMsg::read(tag, &mut self.reader).await? {
-            FramebufferUpdate(count) => self.frame(count).await?,
+            FramebufferUpdate(count) => self.frame(count).await.inspect_err(|error| {
+                let position = self.position;
+                let batch = self.frame.batch;
+                tracing::warn!(?position, ?batch, count, %error, "TCP update rejected");
+            })?,
             Replay {
                 epoch,
                 first,
                 count,
-            } => self.replay(epoch, first, count).await?,
+            } => self
+                .replay(epoch, first, count)
+                .await
+                .inspect_err(|error| {
+                    tracing::warn!(epoch, first, count, %error, "TCP replay rejected");
+                })?,
             Datagram(offer) => self.channel.negotiate(&offer, writer).await?,
             EndOfContinuousUpdates => self.display.end_continuous(self.frame.size),
             ServerCutText(text) => self.display.clipboard(text),
@@ -268,23 +267,33 @@ impl Decoder {
     }
 
     async fn apply(&mut self, update: Update) -> RfbResult<()> {
-        if update.epoch != self.position.epoch {
-            return Ok(());
-        }
-        if update.sequence <= self.position.decoded {
-            return Ok(());
-        }
-        if self.stage(&update).await.is_err() {
+        let epoch = update.epoch;
+        let sequence = update.sequence;
+        let current = epoch == self.position.epoch && sequence > self.position.decoded;
+        let start = Instant::now();
+        if current && let Err(error) = self.stage(&update).await {
+            let screen = self.frame.size.dimensions();
+            tracing::warn!(epoch, sequence, ?screen, %error, "UDP update rejected");
+            if !error.recoverable() {
+                return Err(error);
+            }
             self.frame.discard();
-            self.channel.receipt(Receipt::Reset).await;
+            self.channel.receipt(Receipt::Reset(update)).await;
             return Ok(());
         }
-        if update.order != Order::Delivered {
-            self.display.commit(&mut self.frame)?;
+        if current && update.order != Order::Delivered {
+            let position = Position {
+                epoch,
+                decoded: sequence,
+            };
+            let route = Route::Media {
+                receive: update.span,
+                queue: start.saturating_duration_since(update.received),
+            };
+            self.publish(start, position, route)?;
         }
-        self.channel
-            .receipt(Receipt::Frame(update, self.position))
-            .await;
+        let receipt = Receipt::Frame(update, self.position);
+        self.channel.receipt(receipt).await;
         Ok(())
     }
 
@@ -294,7 +303,11 @@ impl Decoder {
             Order::Preview => Path::Preview,
             Order::Independent => Path::Media,
             _ if sequence != self.position.decoded + 1 => {
-                return Err(VncError::InvalidImageData);
+                let decoded = self.position.decoded;
+                return Err(VncError::MissingReference {
+                    decoded,
+                    actual: sequence,
+                });
             }
             Order::Delivered => {
                 self.position.decoded = sequence;
@@ -302,7 +315,9 @@ impl Decoder {
             }
             Order::Sequential => Path::Media,
         };
-        let data = self.envelope.unpack(&update.data)?;
+        let data = self
+            .codecs
+            .unpack(&mut self.envelope, &update.data, BUFFER_BYTES)?;
         self.codecs.datagram(&mut self.frame, data, path).await?;
         if update.order != Order::Preview {
             self.position.decoded = sequence;
@@ -314,29 +329,40 @@ impl Decoder {
         if !matches!(self.channel, Channel::Connected { .. }) {
             return Err(VncError::WrongServerMessage);
         }
+        let start = Instant::now();
+        self.reader.wait = Duration::ZERO;
         let range = self.position.replay_range(epoch, first, count)?;
         let decoded = self.position.decoded;
         let mut buffer = Buffer::default();
         let mut remaining = BUFFER_BYTES;
         for sequence in range {
-            let size = self.reader.read_u32().await? as usize;
-            remaining = remaining.checked_sub(size).ok_or(VncError::ResourceLimit)?;
-            let packet = self.reader.payload(size, &mut buffer).await?;
+            let length = self.reader.read_u32().await? as usize;
+            if length > remaining {
+                return Err(VncError::ReplaySize { length, remaining });
+            }
+            let packet = self.reader.payload(length, &mut buffer).await?;
             if sequence <= decoded {
+                remaining -= length;
                 continue;
             }
-            let data = self.envelope.unpack(packet)?;
-            let extra = data.len().saturating_sub(size);
-            remaining = remaining
-                .checked_sub(extra)
-                .ok_or(VncError::ResourceLimit)?;
+            let data = self.codecs.unpack(&mut self.envelope, packet, remaining)?;
+            remaining -= length.max(data.len());
             self.codecs
                 .datagram(&mut self.frame, data, Path::Replay)
                 .await?;
             self.position.decoded = sequence;
         }
+        self.publish(start, self.position, Route::Replay(self.reader.wait))?;
         self.advance().await;
-        self.display.commit(&mut self.frame)
+        Ok(())
+    }
+
+    fn publish(&mut self, start: Instant, pos: Position, route: Route) -> RfbResult<()> {
+        let commit = Instant::now();
+        let ready = self.frame.finish()?;
+        let stages = route.complete(pos, start, commit);
+        self.display.commit(ready, stages);
+        Ok(())
     }
 
     async fn advance(&mut self) {
@@ -346,11 +372,13 @@ impl Decoder {
 
     async fn frame(&mut self, count: u16) -> RfbResult<()> {
         self.advance().await;
+        let start = Instant::now();
+        self.reader.wait = Duration::ZERO;
         let schedule = |request| self.display.schedule(request);
         let path = Path::Ordered(&schedule);
         self.codecs
             .update(&mut self.frame, &mut self.reader, count, path)
             .await?;
-        self.display.commit(&mut self.frame)
+        self.publish(start, self.position, Route::Ordered(self.reader.wait))
     }
 }

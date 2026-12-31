@@ -9,6 +9,7 @@ mod framebuffer;
 mod input;
 mod memory;
 mod protocol;
+mod timing;
 
 pub(crate) use auth::Credentials;
 pub(crate) use connection::{Connection, ConnectionRequest, Target};

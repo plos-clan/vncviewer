@@ -20,11 +20,11 @@ pub(super) struct FormOutput {
 pub(super) struct ConnectForm {
     editor: Editor,
     book: AddressBook,
-    pub(super) target: Option<Target>,
+    pub(super) pressed: Option<Target>,
 }
 
 impl ConnectForm {
-    fn endpoint_fields(&mut self, ui: &mut Ui) -> bool {
+    fn endpoint_fields(&mut self, ui: &mut Ui) {
         let port_width = 82.0;
         let spacing = ui.spacing().item_spacing.x;
         let address_width = ui.available_width() - port_width - spacing;
@@ -36,16 +36,14 @@ impl ConnectForm {
             })
             .inner
         };
-        let address = field(address_width, Field::Address, &mut current.address);
+        field(address_width, Field::Address, &mut current.address);
         let port = field(port_width, Field::Port, &mut current.port);
         if port.changed() {
             current.port.retain(|c| c.is_ascii_digit());
         }
-        let editing = address.has_focus() || port.has_focus();
-        !editing && (address.lost_focus() || port.lost_focus())
     }
 
-    fn picture_quality(&mut self, ui: &mut Ui) -> egui::Response {
+    fn picture_quality(&mut self, ui: &mut Ui) {
         use PictureMode::{Balanced, Lossless, LowBandwidth};
         let caption = |mode| match mode {
             Balanced => "Balanced",
@@ -54,10 +52,9 @@ impl ConnectForm {
         };
         let label = ui.label("Picture quality");
         let picture = &mut self.book.current.picture;
-        let selected = *picture;
         let picker = ComboBox::from_id_salt("picture_quality")
             .width(ui.available_width())
-            .selected_text(caption(selected));
+            .selected_text(caption(*picture));
         let mut choice = |ui: &mut Ui, mode| {
             let row = ui.selectable_value(picture, mode, caption(mode));
             if ui.is_sizing_pass() && mode == *picture {
@@ -73,17 +70,13 @@ impl ConnectForm {
             }
             clicked
         });
-        let mut response = menu.response.labelled_by(label.id);
+        let response = menu.response.labelled_by(label.id);
         if menu.inner == Some(true) {
             response.request_focus();
         }
-        if *picture != selected {
-            response.mark_changed();
-        }
-        response
     }
 
-    fn fields(&mut self, ui: &mut Ui) -> bool {
+    fn fields(&mut self, ui: &mut Ui) {
         let current = &mut self.book.current;
         let hint = if current.name.is_empty() {
             current.default_name()
@@ -93,21 +86,17 @@ impl ConnectForm {
         self.editor
             .edit_field(ui, Field::Name(&hint), &mut current.name);
         ui.add_space(4.0);
-        let endpoint = ui.horizontal(|ui| self.endpoint_fields(ui)).inner;
+        ui.horizontal(|ui| self.endpoint_fields(ui));
         ui.add_space(4.0);
-        let picture = self.picture_quality(ui);
+        self.picture_quality(ui);
         ui.add_space(4.0);
         let current = &mut self.book.current;
-        let user = self
-            .editor
+        self.editor
             .edit_field(ui, Field::Username, &mut current.username);
         ui.add_space(4.0);
-        let password = self
-            .editor
+        self.editor
             .edit_field(ui, Field::Password, &mut current.password);
         ui.add_space(4.0);
-        let credentials = user.gained_focus() || password.gained_focus();
-        credentials || picture.gained_focus() || endpoint
     }
 
     pub(super) fn show(&mut self, ui: &mut Ui) -> FormOutput {
@@ -126,11 +115,8 @@ impl ConnectForm {
         let submit = enter && !Popup::is_any_open(ui.ctx());
         ui.vertical(|ui| {
             ui.set_width(CONNECT_FORM_WIDTH);
-            let chosen = self.address_book(ui);
-            let preparing = self.fields(ui);
-            if !composing {
-                self.update_target(preparing || chosen);
-            }
+            self.address_book(ui);
+            self.fields(ui);
             let idle = ui.memory(|memory| memory.focused().is_none());
             let submit = submit && idle && !Popup::is_any_open(ui.ctx());
             self.submit_button(ui, submit, composing)
@@ -138,67 +124,37 @@ impl ConnectForm {
         .inner
     }
 
-    fn update_target(&mut self, prepare: bool) {
-        let (address, port, _) = self.book.current.endpoint();
-        let parsed = port
-            .parse::<NonZeroU16>()
-            .ok()
-            .filter(|_| !address.is_empty());
-        let Some(port) = parsed else {
-            self.target = None;
-            return;
-        };
-        let unchanged = self
-            .target
-            .as_ref()
-            .is_some_and(|t| t.matches(address, port));
-        if !unchanged {
-            self.target = Some(Target::new(address, port));
-        }
-        if prepare && let Some(target) = &mut self.target {
-            target.prepare();
-        }
-    }
-
-    fn pick_profile(&mut self, ui: &mut Ui, width: f32) -> bool {
+    fn pick_profile(&mut self, ui: &mut Ui, width: f32) {
         let selection = self.book.selection();
         let mut selected = selection.map(|(index, _)| index);
         let current = selection.map(|(_, entry)| entry.caption());
         let caption = current.unwrap_or_else(|| "New connection".into());
         let picker = ComboBox::from_id_salt("address_book").width(width);
-        let mut chosen = false;
         picker.selected_text(caption).show_ui(ui, |ui| {
             ui.selectable_value(&mut selected, None, "New connection");
             for (index, caption) in self.book.captions().enumerate() {
-                let choice = ui.selectable_value(&mut selected, Some(index), caption);
-                chosen |= choice.clicked();
+                ui.selectable_value(&mut selected, Some(index), caption);
             }
         });
-        if self.book.select(selected) {
-            self.target = None;
-        }
-        chosen
+        self.book.select(selected);
     }
 
-    fn address_book(&mut self, ui: &mut Ui) -> bool {
+    fn address_book(&mut self, ui: &mut Ui) {
         ui.label("Address Book");
-        let mut chosen = false;
         let delete = ui.horizontal(|ui| {
             let side = ui.spacing().interact_size.y;
             let width = ui.available_width() - side - ui.spacing().item_spacing.x;
-            chosen = self.pick_profile(ui, width);
+            self.pick_profile(ui, width);
             let button = egui::Button::new("×").min_size(egui::Vec2::splat(side));
             ui.add_enabled(self.book.selection().is_some(), button)
                 .on_hover_text("Delete")
                 .clicked()
         });
         if delete.inner {
-            self.target = None;
             self.book.delete();
             self.book.persist();
         }
         ui.add_space(4.0);
-        chosen && !delete.inner
     }
 
     fn submit_button(
@@ -207,27 +163,41 @@ impl ConnectForm {
         submit: bool,
         composing: bool,
     ) -> Option<ConnectionRequest> {
-        let can_connect = !composing && self.target.is_some();
+        let (address, port, _) = self.book.current.endpoint();
+        let port = port
+            .parse::<NonZeroU16>()
+            .ok()
+            .filter(|_| !composing && !address.is_empty());
         let height = ui.spacing().interact_size.y + 4.0;
         let rename_pending = self.book.renamed();
         let label = if rename_pending { "Save" } else { "Connect" };
         let size = egui::vec2(ui.available_width(), height);
         let button = egui::Button::new(label).min_size(size);
-        let response = ui.add_enabled(can_connect, button);
-        let preparing = response.gained_focus() || response.is_pointer_button_down_on();
-        if !can_connect {
+        let response = ui.add_enabled(port.is_some(), button);
+        let pending = self.pressed.take();
+        let port = port?;
+        let pending = pending.filter(|t| t.matches(address, port));
+        let (focused, started, held) = ui.input(|input| {
+            let pointer = &input.pointer;
+            let active = pointer.primary_down() && pointer.could_any_button_be_click();
+            (input.focused, pointer.primary_pressed(), active)
+        });
+        if !focused {
             return None;
         }
-        if !rename_pending
-            && preparing
-            && let Some(target) = &mut self.target
-        {
-            target.prepare();
-        }
-        if !response.clicked() && !submit {
+        let armed = started || pending.is_some();
+        if !submit && !response.clicked() {
+            let down = held && response.is_pointer_button_down_on();
+            if !rename_pending && down && armed {
+                let target = pending.unwrap_or_else(|| Target::preconnect(address, port));
+                self.pressed = Some(target);
+            }
             return None;
         }
-        let target = self.target.take()?;
+        let mouse = response.clicked_by(egui::PointerButton::Primary);
+        if mouse && !armed && !rename_pending {
+            return None;
+        }
         if self.book.remember() {
             self.book.persist();
         }
@@ -241,6 +211,7 @@ impl ConnectForm {
             username: value(&profile.username),
             password: value(&profile.password),
         };
+        let target = pending.unwrap_or_else(|| Target::new(&profile.address, port));
         let request = ConnectionRequest {
             target,
             credentials,

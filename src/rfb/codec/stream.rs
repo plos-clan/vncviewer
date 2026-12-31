@@ -108,7 +108,7 @@ impl Read for Block<'_> {
 pub(super) struct ZstdFrame(Option<DCtx<'static>>);
 
 impl ZstdFrame {
-    fn decompress(&mut self, data: &[u8], output: &mut [u8]) -> RfbResult<()> {
+    pub(super) fn decompress(&mut self, data: &[u8], output: &mut [u8]) -> RfbResult<()> {
         let size = find_frame_compressed_size(data).map_err(Inflater::invalid)?;
         if size != data.len() {
             return Err(VncError::InvalidImageData);
@@ -142,27 +142,5 @@ impl ZstdFrame {
             *pixel = [r.wrapping_add(g), g, b.wrapping_add(g)].into();
         }
         Ok(())
-    }
-}
-
-#[derive(Default)]
-pub(in crate::rfb) struct Envelope {
-    codec: ZstdFrame,
-    buffer: super::Buffer,
-}
-
-impl Envelope {
-    pub(in crate::rfb) fn unpack<'a>(&'a mut self, src: &'a [u8]) -> RfbResult<&'a [u8]> {
-        if src.first() == Some(&0) {
-            return Ok(src);
-        }
-        let size = zstd_safe::get_frame_content_size(src)
-            .ok()
-            .flatten()
-            .and_then(|n| usize::try_from(n).ok())
-            .ok_or(VncError::InvalidImageData)?;
-        let output = self.buffer.writable(size)?;
-        self.codec.decompress(src, output)?;
-        Ok(output)
     }
 }

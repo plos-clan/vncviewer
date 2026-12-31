@@ -2,7 +2,7 @@ use std::sync::Arc;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use xkeysym::Keysym;
 
-use super::{RfbResult, VncError::ResourceLimit};
+use super::{RfbResult, VncError::InputOverflow};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Pointer {
@@ -92,7 +92,7 @@ impl InputEvent {
             }
             Self::Clipboard(text) => {
                 let mut header = [6, 0, 0, 0, 0, 0, 0, 0];
-                let length = u32::try_from(text.len()).map_err(|_| ResourceLimit)?;
+                let length = u32::try_from(text.len()).map_err(|_| InputOverflow)?;
                 header[4..].copy_from_slice(&length.to_be_bytes());
                 out.write_all(&header).await?;
                 out.write_all(text.as_bytes()).await?;

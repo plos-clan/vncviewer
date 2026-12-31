@@ -56,7 +56,7 @@ impl Fence {
         let length = usize::from(packet[8]);
         let payload = packet
             .get_mut(9..9 + length)
-            .ok_or(VncError::ResourceLimit)?;
+            .ok_or(VncError::FenceSize(length))?;
         reader.read_exact(payload).await?;
         Ok(Self { packet })
     }

@@ -4,7 +4,7 @@ mod raster;
 
 use std::sync::Arc;
 
-pub(crate) use damage::{Damage, Region};
+pub(crate) use damage::{Damage, Region, Regions};
 pub(crate) use geometry::{ImageSize, Rect};
 pub(crate) use raster::Raster;
 

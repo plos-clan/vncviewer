@@ -21,15 +21,6 @@ impl Raster<'_> {
         }
     }
 
-    pub(crate) fn revise(&mut self, area: Rect, update: Rect, source: &[Pixel]) {
-        let Some(overlap) = area.intersect(update) else {
-            return;
-        };
-        let [pitch, _] = update.size.dimensions();
-        let start = overlap.relative_to(update).offset(pitch);
-        self.write(overlap.relative_to(area), &source[start..], pitch);
-    }
-
     pub(crate) fn copy(&mut self, source: Rect, target: Rect) {
         let [stride, _] = self.size.dimensions();
         let [width, height] = target.size.dimensions();
@@ -48,36 +39,6 @@ impl Raster<'_> {
             (0..height).rev().for_each(row);
         } else {
             (0..height).for_each(row);
-        }
-    }
-
-    pub(crate) fn restore(&mut self, area: Rect, src: &[Pixel], covered: Rect) {
-        let [stride, _] = self.size.dimensions();
-        let offset = area.offset(stride);
-        let Some(overlap) = area.intersect(covered) else {
-            self.write(area, &src[offset..], stride);
-            return;
-        };
-        if overlap == area {
-            return;
-        }
-        let [x, y] = area.origin.map(usize::from);
-        let [w, h] = area.size.dimensions();
-        let [start, top] = overlap.origin.map(usize::from);
-        let [width, height] = overlap.size.dimensions();
-        let end = start + width;
-        let rows = top..top + height;
-        let mut copy = |span: std::ops::Range<usize>| {
-            self.pixels[span.clone()].copy_from_slice(&src[span]);
-        };
-        for row in y..y + h {
-            let base = row * stride;
-            if !rows.contains(&row) {
-                copy(base + x..base + x + w);
-            } else {
-                copy(base + x..base + start);
-                copy(base + end..base + x + w);
-            }
         }
     }
 

@@ -9,7 +9,6 @@ use super::memory::{Buffer, PayloadRead};
 use super::protocol::{Compression, FrameRequest, Image, Rectangle};
 use super::{RfbResult, VncError};
 use bytes::Buf;
-pub(super) use stream::Envelope;
 use tokio::io::AsyncReadExt;
 
 pub(super) enum Path<'a> {
@@ -20,24 +19,49 @@ pub(super) enum Path<'a> {
 }
 
 impl Path<'_> {
-    fn batch(&self, first: &Rectangle, count: u16) -> RfbResult<Batch> {
-        use Rectangle::{Copy, Page};
-        match (self, first) {
-            (Self::Replay, Copy { .. }) => Ok(Batch::Direct),
-            (Self::Ordered(_) | Self::Media, Page(p)) if count > 1 => Ok(Batch::Page(*p)),
-            (Self::Replay, _) | (_, Page(_)) => Err(VncError::InvalidImageData),
-            (Self::Preview, _) => Ok(Batch::Preview),
-            _ => Ok(Batch::Direct),
-        }
+    fn begin(&self, fb: &mut Framebuffer, rect: Rectangle, count: u16) -> RfbResult<()> {
+        use self::Image::{Overlay, Planar};
+        use Rectangle::{Copy, Image, Page};
+        let batch = match (self, rect) {
+            (Self::Replay, Copy { .. }) => Batch::Direct,
+            (Self::Replay, _) => return Err(VncError::InvalidImageData),
+            (_, Image(Overlay(..))) if count == 1 => return Ok(()),
+            (Self::Preview, Image(Planar(_))) if count == 1 => Batch::Preview,
+            (Self::Preview, _) => return Err(VncError::InvalidImageData),
+            (_, Page(page)) if count > 1 => Batch::Page(page),
+            (_, Page(_)) => return Err(VncError::InvalidImageData),
+            _ => Batch::Direct,
+        };
+        fb.begin(batch, count)
     }
 
-    fn accepts(&self, image: &Image, direct: bool) -> bool {
-        match image {
-            Image::Zrle(..) => matches!(self, Self::Ordered(_)),
-            Image::ResetVideo => direct && matches!(self, Self::Ordered(_)),
-            Image::Video(_) => direct && !matches!(self, Self::Replay),
-            _ => true,
+    async fn read(
+        &self,
+        frame: &mut Framebuffer,
+        input: &mut impl PayloadRead,
+        index: u16,
+        count: u16,
+    ) -> RfbResult<Rectangle> {
+        use self::Image::{Overlay, ResetVideo, Video, Zrle};
+        use Rectangle::*;
+        let rect = Rectangle::read(input, frame.size).await?;
+        if index == 0 {
+            self.begin(frame, rect, count)?;
         }
+        let valid = match rect {
+            Page(_) => index == 0,
+            Copy { .. } => matches!(frame.batch, Batch::Direct),
+            Image(Overlay(..)) => count == 1,
+            Image(Zrle(..)) => matches!(self, Self::Ordered(_)),
+            Image(Video(_)) => {
+                matches!(frame.batch, Batch::Direct) && !matches!(self, Self::Replay)
+            }
+            DesktopSize(_) | LastRect | Empty | Image(ResetVideo) => {
+                matches!((self, frame.batch), (Self::Ordered(_), Batch::Direct))
+            }
+            Image(_) => true,
+        };
+        valid.then_some(rect).ok_or(VncError::InvalidImageData)
     }
 }
 
@@ -74,6 +98,31 @@ impl Default for Codecs {
 }
 
 impl Codecs {
+    pub(super) fn unpack<'a>(
+        &mut self,
+        buffer: &'a mut Buffer,
+        src: &'a [u8],
+        limit: usize,
+    ) -> RfbResult<&'a [u8]> {
+        if src.first() == Some(&0) {
+            return Ok(src);
+        }
+        let size = zstd_safe::get_frame_content_size(src)
+            .ok()
+            .flatten()
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or(VncError::InvalidImageData)?;
+        if size > limit {
+            return Err(VncError::DecodedSize {
+                length: size,
+                limit,
+            });
+        }
+        let output = buffer.writable(size)?;
+        self.zstd.decompress(src, output)?;
+        Ok(output)
+    }
+
     pub(super) async fn datagram(
         &mut self,
         frame: &mut Framebuffer,
@@ -101,58 +150,46 @@ impl Codecs {
         count: u16,
         path: Path<'_>,
     ) -> RfbResult<()> {
-        let ordered = matches!(path, Path::Ordered(_));
-        let mut direct = false;
         let mut request = FrameRequest::Incremental(frame.size);
-        let mut tail = None;
+        let mut schedule = match path {
+            Path::Ordered(send) => Some(send),
+            _ => None,
+        };
         for index in 0..count {
-            let rect = Rectangle::read(input, frame.size).await?;
-            if let Rectangle::Overlay { rect, generation } = rect
-                && count == 1
-                && !matches!(path, Path::Replay)
-            {
-                let target = frame.overlay(rect, generation)?;
-                self.planar(target, input).await?;
-                break;
-            }
-            if index == 0 {
-                let batch = path.batch(&rect, count)?;
-                direct = matches!(batch, Batch::Direct);
-                frame.begin(batch, count)?;
-            }
-            if let Rectangle::DesktopSize(size) = rect
-                && ordered
-                && direct
-            {
-                *frame = Framebuffer::new(size);
-                self.video.reset();
-                request = FrameRequest::Full(size);
-                continue;
-            }
-            if let Rectangle::Copy { source, target } = rect
-                && direct
-            {
-                frame.copy(source, target);
-                continue;
-            }
+            let header = path.read(frame, input, index, count).await;
+            let rect = header.inspect_err(|error| {
+                let screen = frame.size.dimensions();
+                tracing::warn!(index, count, ?screen, %error, "RFB rectangle header");
+            })?;
             let image = match rect {
-                Rectangle::Page(_) if index == 0 => continue,
-                Rectangle::LastRect if ordered && direct => break,
-                Rectangle::Empty if ordered && direct => continue,
-                Rectangle::Image(image) if path.accepts(&image, direct) => image,
-                _ => return Err(VncError::InvalidImageData),
+                Rectangle::LastRect => break,
+                Rectangle::DesktopSize(size) => {
+                    *frame = Framebuffer::new(size);
+                    self.video.reset();
+                    request = FrameRequest::Full(size);
+                    continue;
+                }
+                Rectangle::Copy { source, target } => {
+                    frame.copy(source, target)?;
+                    continue;
+                }
+                Rectangle::Image(image) => image,
+                Rectangle::Empty | Rectangle::Page(_) => continue,
             };
-            if ordered && index + 1 == count {
-                tail = Some(image);
-                break;
+            if index + 1 == count
+                && !matches!(image, Image::Overlay(..))
+                && let Some(send) = schedule.take()
+            {
+                send(request);
             }
-            self.decode(frame, image, input).await?;
+            if let Err(error) = self.decode(frame, image, input).await {
+                let batch = frame.batch;
+                tracing::warn!(index, count, ?batch, ?image, %error, "RFB image");
+                return Err(error);
+            }
         }
-        if let Path::Ordered(schedule) = path {
-            schedule(request);
-        }
-        if let Some(image) = tail {
-            self.decode(frame, image, input).await?;
+        if let Some(send) = schedule {
+            send(request);
         }
         Ok(())
     }
@@ -181,6 +218,10 @@ impl Codecs {
                 Ok(())
             }
             Image::Planar(rect) => self.planar(frame.raster(rect)?, reader).await,
+            Image::Overlay(rect, generation) => {
+                let target = frame.overlay(rect, generation)?;
+                self.planar(target, reader).await
+            }
             Image::Raw(rect) => {
                 let target = frame.raster(rect)?;
                 let bytes = bytemuck::cast_slice_mut(target.pixels);

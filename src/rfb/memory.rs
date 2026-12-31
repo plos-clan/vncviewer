@@ -1,6 +1,7 @@
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
+use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
 use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
@@ -10,6 +11,7 @@ use tokio_util::task::AbortOnDropHandle;
 use super::{RfbResult, VncError};
 
 pub(super) const BUFFER_BYTES: usize = 128 * 1024 * 1024;
+pub(super) const UPDATE_HEADER_BYTES: usize = 64 * 1024 * 1024;
 pub(super) const TEXT_BYTES: usize = 8 * 1024 * 1024;
 pub(super) const METADATA_BYTES: usize = 64 * 1024;
 
@@ -19,10 +21,14 @@ pub(super) struct Buffer(Vec<u8>);
 impl Buffer {
     pub(super) fn writable(&mut self, length: usize) -> RfbResult<&mut [u8]> {
         if length > BUFFER_BYTES {
-            return Err(VncError::ResourceLimit);
+            return Err(VncError::DecodedSize {
+                length,
+                limit: BUFFER_BYTES,
+            });
         }
         if length > self.0.len() {
-            self.0.try_reserve(length - self.0.len())?;
+            let reserve = length.next_power_of_two().min(BUFFER_BYTES);
+            self.0.try_reserve_exact(reserve - self.0.len())?;
             self.0.resize(length, 0);
         }
         Ok(&mut self.0[..length])
@@ -64,7 +70,7 @@ pub(super) trait TextRead: AsyncRead + Unpin {
     async fn read_text(&mut self, maximum: usize) -> RfbResult<String> {
         let length = self.read_u32().await? as usize;
         if length > maximum {
-            return Err(VncError::ResourceLimit);
+            return Err(VncError::TextSize { length, maximum });
         }
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(length)?;
@@ -84,6 +90,8 @@ pub(super) struct ReadAhead {
     recycle: mpsc::Sender<BytesMut>,
     block: BytesMut,
     offset: usize,
+    blocked: Option<Instant>,
+    pub(super) wait: Duration,
     _reader: AbortOnDropHandle<()>,
 }
 
@@ -101,6 +109,8 @@ impl ReadAhead {
             recycle,
             block: BytesMut::new(),
             offset: 0,
+            blocked: None,
+            wait: Duration::ZERO,
             _reader: AbortOnDropHandle::new(worker),
         }
     }
@@ -129,7 +139,14 @@ impl ReadAhead {
         if self.offset < self.block.len() {
             return Poll::Ready(Ok(()));
         }
-        let Some(next) = ready!(self.ready.poll_recv(cx)) else {
+        let Poll::Ready(next) = self.ready.poll_recv(cx) else {
+            self.blocked.get_or_insert_with(Instant::now);
+            return Poll::Pending;
+        };
+        if let Some(since) = self.blocked.take() {
+            self.wait += since.elapsed();
+        }
+        let Some(next) = next else {
             return Poll::Ready(Ok(()));
         };
         let mut used = std::mem::replace(&mut self.block, next?);
@@ -166,6 +183,10 @@ impl PayloadRead for ReadAhead {
         length: usize,
         scratch: &'a mut Buffer,
     ) -> RfbResult<&'a [u8]> {
+        if length > BUFFER_BYTES {
+            let limit = BUFFER_BYTES;
+            return Err(VncError::Payload { length, limit });
+        }
         if (1..=Self::BLOCK).contains(&length) {
             std::future::poll_fn(|cx| self.refill(cx)).await?;
         }

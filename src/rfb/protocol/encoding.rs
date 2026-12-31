@@ -19,35 +19,38 @@ pub(super) const ZRLE: i32 = 16;
 pub(super) const TIGHT_ZSTD: i32 = 26;
 pub(super) const ZSTD_RLE: i32 = 28;
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub(in crate::rfb) enum Compression {
     Zlib,
     Zstd,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::rfb) enum VideoReset {
     None,
     Region,
     All,
 }
 
+#[derive(Debug, Clone, Copy)]
 pub(in crate::rfb) struct VideoPacket {
     pub(in crate::rfb) rect: Rect,
     pub(in crate::rfb) length: usize,
     pub(in crate::rfb) reset: VideoReset,
 }
 
+#[derive(Debug, Clone, Copy)]
 pub(in crate::rfb) enum Image {
     ResetVideo,
     Planar(Rect),
+    Overlay(Rect, u32),
     Raw(Rect),
     Tight(Rect, Compression),
     Zrle(Rect, Compression),
     Video(VideoPacket),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub(in crate::rfb) struct Page {
     pub(in crate::rfb) generation: u32,
     pub(in crate::rfb) part: u32,
@@ -82,9 +85,9 @@ impl Page {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
 pub(in crate::rfb) enum Rectangle {
     Page(Page),
-    Overlay { rect: Rect, generation: u32 },
     Image(Image),
     Copy { source: Rect, target: Rect },
     DesktopSize(ImageSize),
@@ -93,11 +96,13 @@ pub(in crate::rfb) enum Rectangle {
 }
 
 impl Rectangle {
+    pub(in crate::rfb) const HEADER_BYTES: usize = 12;
+
     pub(in crate::rfb) async fn read(
         input: &mut (impl AsyncRead + Unpin),
         screen: ImageSize,
     ) -> RfbResult<Self> {
-        let mut header = [0; 12];
+        let mut header = [0; Self::HEADER_BYTES];
         input.read_exact(&mut header).await?;
         let mut fields = header.as_slice();
         let origin = [fields.get_u16(), fields.get_u16()];
@@ -139,7 +144,7 @@ impl Rectangle {
             PAGE => {
                 let rect = region()?;
                 let generation = input.read_u32().await?;
-                return Ok(Self::Overlay { rect, generation });
+                Image::Overlay(rect, generation)
             }
             LAST_RECT => return Ok(Self::LastRect),
             DESKTOP_SIZE => return image_size(width, height).map(Self::DesktopSize),
